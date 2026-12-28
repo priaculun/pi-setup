@@ -98,7 +98,8 @@ For production, only the captain can run `deploy-gate approve` or `deploy-gate r
      (review is bound to the head SHA). This avoids $O(N^2)$ rebases and self-hosted runner CI stampedes.
    - In delegated mode, start the `reviewer` template as a direct child of the authorized hc root. Use the same machine and GitHub account. After review, choose the next dependency-ready PR with `pr-gate next N --sha <full-head-sha>` for every tier. A new selection clears its prior decision. Re-select after a new review or base change.
    - **low / medium** require green CI and independent review. For **high** in delegated mode, the authorized coordinator records `pr-gate orchestrate N --sha <full-head-sha> --reason "why this is ready now"` before merge. A reviewer or worker may never do this.
-   - For high risk without delegation, control or deployment changes, incomplete file lists or stricter user rules, wait for the captain at the front of the queue. Move the card to `others` and request `pr-gate approve N` in a human terminal. If a stricter policy conflicts with delegation, stop and escalate.
+   - For an explicitly listed pilot change, verify the full diff and isolation independently. Use `orchestrate` only if `pr-gate check N` reports a passing pilot review, the current queue and base match, and no stricter policy applies. Explain the evidence in `--reason`. Grants made with `--also` still have separate lists, queues and revocation per repo.
+   - For high risk without delegation, control or deployment changes outside that exception, incomplete file lists or stricter user rules, wait for the captain at the front of the queue. Move the card to `others` and request `pr-gate approve N` in a human terminal. If a stricter policy conflicts with delegation, stop and escalate.
    - After merge, fetch and fast-forward clean local main, verify equality with `origin/main`, and track any release awaiting human approval separately.
 7. **Cleanup** after verifying the PR is `MERGED` and worktree `HEAD` matches the merged PR head SHA
    (`gh pr view <pr> --json state,headRefOid`) — and also run terminal cleanup immediately if a task/PR is
@@ -161,6 +162,8 @@ For production, only the captain can run `deploy-gate approve` or `deploy-gate r
    pr-gate review <pr> approve --sha <head-sha> --body "<summary>"             # optionally --risk medium|high
    pr-gate review <pr> changes --sha <head-sha> --body "<findings: file:line, problem, fix>"
    ```
+   For a listed candidate (`pr-gate risk N`), capture the full base and head SHAs before review. Only a direct independent reviewer may append `--integration-only <full-base-sha>` to an approving review. Check the whole diff, automation, required CI tests, permissions, runners, triggers, secrets and callers. Document evidence that production is isolated. Never attest changes to policy, approval controls, trusted deployment wrappers or their dependencies, production access, activation, rollback or migration execution. If unsure, omit the flag and explain. Stop any automatic deployment. A changed base or head requires fresh review.
+
    Raise risk (`--risk medium|high`) when the change is riskier than its paths suggest
    (e.g. behaviour change in a hot path, data loss potential). You can raise, never lower.
 

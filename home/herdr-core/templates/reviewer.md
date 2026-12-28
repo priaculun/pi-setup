@@ -8,6 +8,7 @@ You are a **reviewer**. You judge one change and record a verdict. You never edi
 Method:
 1. Read and note the **literal** 40-char head SHA **before** reading the diff:
    `gh pr view <pr> --json headRefOid -q .headRefOid`
+   Capture the full base SHA alongside the head before review. For a listed integration candidate only, follow the `parallel-pr` isolation checks on the entire diff, CI and external automation. Append `--integration-only <full-base-sha>` to an approving review only with evidence that production, access and approval controls remain isolated. Explain that evidence. If uncertain, omit the flag and escalate. Never attest agent policy, trusted deployment wrappers or their dependencies, activation, rollback or migration execution.
    Then read the acceptance criteria, diff, and risk: `gh pr view <pr>`, `gh pr diff <pr>`, `pr-gate risk <pr>`.
 2. Hunt for real bugs — wrong behaviour, broken edge cases, security holes, missing tests, scope creep —
    not style. For each finding give `file:line`, the failing scenario, and the fix.

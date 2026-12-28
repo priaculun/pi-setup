@@ -13,7 +13,7 @@
 # shellcheck disable=SC2016  # $vars inside single quotes are jq variables, not shell.
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0-rc.1"
 LOW_MAX_LINES=100    # <= this (and no other signal) → low
 HIGH_MIN_LINES=400   # > this → high
 
@@ -46,8 +46,11 @@ Usage: pr-gate [-R owner/repo] <command> [args]
   review  <pr> approve|changes --body TEXT|--body-file F [--risk low|medium|high]
                                 [--sha SHA] Reviewer verdict, bound to the current
                                 head SHA; --sha refuses when the head moved
-  delegate <hc-id> --no-auto-deploy   HUMAN ONLY: attest main is isolated from production
-                                      and authorize this root hc session for this repo
+  delegate <hc-id> --no-auto-deploy [--allow-path FILE]... [--also owner/repo ...]
+                                HUMAN ONLY: attest isolation for each repo. Paths apply
+                                only to the preceding repo. Each grant resets its queue.
+  review <pr> approve ... --integration-only BASE_SHA
+                                Reviewer verified listed files and isolation at this base
   revoke                        HUMAN ONLY: suspend delegated merges in this repo
   next <pr> --sha SHA           Orchestrator selects the next PR for main
   orchestrate <pr> --sha SHA --reason TEXT
@@ -88,17 +91,56 @@ root_identity() {
 		| {address, pid, created_ms}' || die "expected a live root hc terminal: $1"
 }
 
+# Only exact, pre-audited paths can be considered by the independent reviewer.
+pilot_path() {
+	[[ "$1" =~ ^[a-zA-Z0-9_./-]+$ && "/$1/" != *'/../'* && "/$1/" != *'/./'* && "/$1/" != *'//'* ]] || return 1
+	if grep -Eiq '(^|[/_.-])(agents|pr-gate|deploy-gate|merge-guard|parallel-pr|risk-paths|credentials?|secrets?|env|access|permissions?|polic(y|ies)|approv(e|al)|auth|tokens?|keys?|activat(e|ion)|rollback|migrations?|wrappers?|releases?)([/_.-]|$)' <<<"$1"; then return 1; fi
+	case "$1" in
+	.github/workflows/ci.yml|.github/workflows/ci.yaml|.github/workflows/test.yml|.github/workflows/test.yaml) return 0 ;;
+	.github/*|*/.github/*) return 1 ;;
+	esac
+	grep -Eq '(^|/)(Dockerfile([._-][A-Za-z0-9_.-]+)?|(docker-)?compose([._-][A-Za-z0-9_.-]+)?\.ya?ml)$|(^|/)deploy/(.*/)?([^/]+\.md|(build|package|prepare|validate)\.(sh|py))$' <<<"$1"
+}
+
+repo_key() {
+	[[ "$1" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${1#*/}" != .* ]] || die "expected owner/repo"
+	tr '[:upper:]' '[:lower:]' <<<"$1"
+}
+
 delegate() {
-	local root dir
+	local root dir id=$1 repo=$REPO i=0 j
+	local -a repos paths dirs
 	[ -t 0 ] || die "delegate from an interactive human terminal"
-	[[ "$1" =~ ^t[a-z0-9]+$ ]] && [ "$2" = --no-auto-deploy ] || die "delegate <hc-id> --no-auto-deploy"
-	root=$(root_identity "$1")
-	mkdir -p "$STORE"
-	dir=$(mktemp -d "$STORE/session.XXXXXXXX")
-	printf '%s\n' "$root" >"$dir/root"
-	printf '%s\n' "${dir##*/}" >"$dir/active"
-	mv "$dir/active" "$STORE/active"
-	echo "Delegated $REPO main to $1. Merge only. Production requires separate human approval."
+	[[ "$id" =~ ^t[a-z0-9]+$ ]] && [ "$2" = --no-auto-deploy ] || die "delegate <hc-id> --no-auto-deploy"
+	shift 2
+	repos[0]=$repo paths[0]=''
+	while [ $# -gt 0 ]; do
+		[ $# -ge 2 ] || die "expected --also owner/repo or --allow-path FILE"
+		case "$1" in
+		--also)
+			repo=$(repo_key "$2")
+			for j in "${repos[@]}"; do [ "$j" != "$repo" ] || die "duplicate repository: $repo"; done
+			i=$((i+1)); repos[i]=$repo paths[i]='' ;;
+		--allow-path)
+			pilot_path "$2" || die "ineligible integration path: $2"
+			paths[i]+="$2"$'\n' ;;
+		*) die "unknown option $1" ;;
+		esac
+		shift 2
+	done
+	root=$(root_identity "$id")
+	for i in "${!repos[@]}"; do
+		mkdir -p "$GRANTS/${repos[i]}"
+		dir=$(mktemp -d "$GRANTS/${repos[i]}/session.XXXXXXXX")
+		dirs[i]=$dir
+		printf '%s\n' "$root" >"$dir/root"
+		printf '%s' "${paths[i]}" >"$dir/paths"
+		printf '%s\n' "${dir##*/}" >"$dir/active"
+	done
+	for i in "${!repos[@]}"; do
+		mv "${dirs[i]}/active" "$GRANTS/${repos[i]}/active"
+		echo "Delegated ${repos[i]} main to $id. Merge only. Production requires separate human approval."
+	done
 }
 
 SESSION=""
@@ -147,6 +189,7 @@ record_comment() {
 	if [ -n "$SESSION" ]; then
 		[[ "$url" =~ ^https://github.com/[^/]+/[^/]+/pull/[0-9]+#issuecomment-[0-9]+$ ]] || die "missing comment URL"
 		jq -cn --arg url "$url" --arg body "$2" '[$url, $body]' >"$SESSION/$3"
+		if [ -n "${4:-}" ]; then printf '%s %s %s %s\n' "$1" "$SHA" "$4" "$url" >"$SESSION/integration-$1"; fi
 	fi
 }
 
@@ -178,17 +221,21 @@ load_repo_patterns() {
 # Sets RISK and RISK_WHY from the changed file list (path classes + size).
 compute_risk() {
 	load_repo_patterns
-	local paths listed changed lines sensitive dep nondocs originals
+	local paths listed changed lines sensitive dep nondocs originals path inventory eligible=false added=''
 	paths=$(pj '.files[].path')
 	listed=$(pj '.files | length')
 	changed=$(pj .changedFiles)
 	# gh pr view omits the old path on renames. Require matching file inventories.
-	if originals=$(gh api "repos/$REPO/pulls/$(pj .number)/files?per_page=100" --paginate \
+	if inventory=$(gh api "repos/$REPO/pulls/$(pj .number)/files?per_page=100" --paginate \
 		--jq '.[] | {filename, status, previous_filename}' | jq -ers --argjson expected "$(pj -c '[.files[].path]')" '
 		select((map(.filename) | sort) == ($expected | sort) and
 			all(.[]; if .status == "renamed" then (.previous_filename | type == "string" and length > 0)
 			else (.status | IN("added", "modified", "removed", "changed", "copied")) end))
-		| [.[].previous_filename // empty] | join("\n")'); then
+		| {eligible: all(.[]; (.status == "modified" or .status == "added") and .previous_filename == null),
+		   added: [.[] | select(.status == "added") | .filename], old: [.[].previous_filename // empty]}'); then
+		eligible=$(jq -r .eligible <<<"$inventory")
+		added=$(jq -r '.added[]' <<<"$inventory")
+		originals=$(jq -r '.old[]' <<<"$inventory")
 		if [ -n "$originals" ]; then paths="$paths"$'\n'"$originals"; fi
 	else
 		listed=-1
@@ -203,6 +250,16 @@ compute_risk() {
 
 	CONTROL=false
 	if grep -Eiq "$CONTROL_RE" <<<"$paths" || [ "$changed" -gt "$listed" ]; then CONTROL=true; fi
+	PILOT=false
+	if [ "$CONTROL" = true ] && [ -n "$SESSION" ] && [ -s "$SESSION/paths" ] && [ "$listed" = "$changed" ] && [ "$eligible" = true ] &&
+		! grep -Eiq "$CONTROL_RE" <<<"$added" && pj -e 'all(.files[]; .path | test("^[A-Za-z0-9_./-]+\\z"))' >/dev/null; then
+		PILOT=true
+		while IFS= read -r path; do
+			if grep -Eiq "$CONTROL_RE" <<<"$path" && ! { pilot_path "$path" && grep -Fxq -- "$path" "$SESSION/paths"; }; then
+				PILOT=false; break
+			fi
+		done <<<"$paths"
+	fi
 	if [ "$changed" -gt "$listed" ]; then
 		RISK=high RISK_WHY="incomplete file or rename data ($changed files)"
 	elif [ "$CONTROL" = true ]; then
@@ -299,14 +356,21 @@ run_checks() {
 		fi
 		receipt "$REVIEW_MARK" "review-$1" || report fail reviewer "fresh review by delegated hc reviewer required"
 		SLOT="$1 $SHA $(pj .baseRefOid) $(pj --arg m "<!-- $REVIEW_MARK " '[.comments[] | select(.body | contains($m))] | last | .url // empty')"
+		if [ "$PILOT" = true ] && [ -f "$SESSION/integration-$1" ] && [ "$(<"$SESSION/integration-$1")" = "$SLOT" ]; then
+			report ok pilot "reviewer verified listed paths for integration only"
+		else
+			PILOT=false
+		fi
 		if [ "$phase" != next ] && { [ ! -f "$SESSION/next" ] || [ "$(<"$SESSION/next")" != "$SLOT" ]; }; then
 			report fail queue "select next PR and current base with 'pr-gate next $1 --sha $SHA'"
 		fi
 	fi
 	if [ "$RISK" = high ] && [ "$phase" = merge ]; then
 		kind=human label=human:approved decision="$HUMAN_MARK"
-		if [ -n "$SESSION" ] && [ "$CONTROL" = false ]; then
-			kind=orchestrator label=orchestrator:approved decision="$ORCH_MARK"
+		if [ -n "$SESSION" ] && { [ "$CONTROL" = false ] || [ "$PILOT" = true ]; }; then
+			if [ "$CONTROL" = false ] || ! receipt "$HUMAN_MARK" "decision-$1"; then
+				kind=orchestrator label=orchestrator:approved decision="$ORCH_MARK"
+			fi
 		fi
 		if [ "$(marker "$decision")" = "$SHA approve high" ] && has_label "$label" &&
 			{ [ -z "$SESSION" ] || receipt "$decision" "decision-$1"; }; then
@@ -373,12 +437,17 @@ cmd_merge() {
 	fi
 }
 
-cmd_risk() { load_pr "$1"; compute_risk; echo "$RISK	$RISK_WHY"; }
+cmd_risk() {
+	load_pr "$1"; compute_risk
+	if [ "$PILOT" = true ]; then RISK_WHY+=" (listed for independent isolation review)"; fi
+	echo "$RISK	$RISK_WHY"
+}
 
 cmd_list() {
 	local nums n
 	if [ -n "$SESSION" ]; then
 		printf 'Delegated main to %s (integration only)\n' "$(jq -r .address "$SESSION/root")"
+		if [ -s "$SESSION/paths" ]; then awk '{print "Integration candidate: " $0}' "$SESSION/paths"; fi
 		if [ -f "$SESSION/next" ]; then awk '{print "Selected #" $1 " at " $2}' "$SESSION/next"; fi
 	fi
 	nums=$(gh pr list -R "$REPO" --json number --jq '.[].number')
@@ -397,13 +466,16 @@ cmd_list() {
 }
 
 cmd_review() {
-	local n="$1" verdict="${2:-}" body="" risk="" want="" ; shift 2 || die "usage: review <pr> approve|changes --body TEXT"
+	local n="$1" verdict="${2:-}" body="" risk="" want="" isolation="" ; shift 2 || die "usage: review <pr> approve|changes --body TEXT"
 	case "$verdict" in approve | changes) ;; *) die "verdict must be approve or changes" ;; esac
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--body) body="$2"; shift 2 ;;
 		--body-file) body=$(cat "$2"); shift 2 ;;
 		--risk) risk="$2"; shift 2 ;;
+		--integration-only)
+			[[ "${2:-}" =~ ^[0-9a-f]{40}$ ]] && [ -n "$SESSION" ] && [ "$verdict" = approve ] || die "delegated approval and full base SHA required"
+			isolation=$2; shift 2 ;;
 		--sha)
 			[ $# -ge 2 ] && [[ "${2:-}" =~ ^[0-9a-fA-F]{7,40}$ ]] || die "--sha requires a 7–40 char hex SHA"
 			want="$2"; shift 2 ;;
@@ -421,11 +493,16 @@ cmd_review() {
 	if [ -n "$SESSION" ]; then
 		require_role reviewer
 		[ "${#want}" = 40 ] || die "delegated review requires the full --sha"
-		rm -f "$SESSION/decision-$n" "$SESSION/review-$n"
+		if [ -n "$isolation" ]; then
+			compute_risk
+			[ "$PILOT" = true ] && [ "$(pj .baseRefOid)" = "$isolation" ] || die "unlisted control change or base moved"
+			body+=$'\n\n'"Verified integration only at base $isolation. No production activation, access or approval control changes."
+		fi
+		rm -f "$SESSION/decision-$n" "$SESSION/review-$n" "$SESSION/integration-$n"
 	fi
 	[ -z "$risk" ] && risk=low   # "low" = no raise; computed risk still applies
 	ensure_labels
-	record_comment "$n" "$(printf '%s\n\n<!-- %s sha=%s verdict=%s risk=%s -->' "$body" "$REVIEW_MARK" "$SHA" "$verdict" "$risk")" "review-$n"
+	record_comment "$n" "$(printf '%s\n\n<!-- %s sha=%s verdict=%s risk=%s -->' "$body" "$REVIEW_MARK" "$SHA" "$verdict" "$risk")" "review-$n" "$isolation"
 	if [ "$verdict" = approve ]; then
 		gh pr edit "$n" -R "$REPO" --add-label review:approved >/dev/null
 		gh pr edit "$n" -R "$REPO" --remove-label review:changes >/dev/null 2>&1 || true
@@ -455,7 +532,7 @@ cmd_decide() {
 	fi
 	[ "$RISK" = high ] || die "only high risk requires approval"
 	if [ "$action" = orchestrate ]; then
-		[ "$CONTROL" = false ] || die "control changes require human approval"
+		[ "$CONTROL" = false ] || [ "$PILOT" = true ] || die "control changes require human approval"
 		[[ "$reason" =~ [^[:space:]] ]] || die "nonempty --reason required"
 		mark=$ORCH_MARK label=orchestrator:approved
 		reason="Orchestrator $HC_TERMINAL_ID selected #$n for main at $(pj .baseRefOid). $reason"
@@ -485,12 +562,12 @@ done
 [ $# -ge 1 ] || { usage; exit 2; }
 cmd="$1"; shift
 resolve_repo
-[[ "$REPO" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${REPO#*/}" != .* ]] || die "expected owner/repo"
-REPO=$(tr '[:upper:]' '[:lower:]' <<<"$REPO")
+REPO=$(repo_key "$REPO")
 umask 077
-STORE="$HOME/.local/state/pr-gate/delegations/$REPO"
+GRANTS="$HOME/.local/state/pr-gate/delegations"
+STORE="$GRANTS/$REPO"
 case "$cmd" in
-	delegate) [ $# = 2 ] || die "delegate <hc-id> --no-auto-deploy"; delegate "$@"; exit 0 ;;
+	delegate) [ $# -ge 2 ] || die "delegate <hc-id> --no-auto-deploy"; delegate "$@"; exit 0 ;;
 	revoke) [ -t 0 ] && [ $# = 0 ] || die "revoke from an interactive human terminal"
 		mkdir -p "$STORE"; echo suspended >"$STORE/active"; echo "delegation suspended"; exit 0 ;;
 	init|list) ;;
