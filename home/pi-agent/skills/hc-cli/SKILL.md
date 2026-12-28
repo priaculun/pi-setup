@@ -23,9 +23,11 @@ hc wait review                       # until it stops working, exits, or message
 hc read --lines 100 review           # screen + history (after it finished, or when blocked)
 ```
 
-Cleanup: `hc kill <t>` then `hc rm <t>`. Only ever clean up terminals you started.
+Cleanup: `hc kill <t>; hc rm <t>` (use `hc ls --all` to spot finished/idle children). Only ever clean up terminals you started.
 
 ## Rules that bite
+
+- **Close children you no longer need.** After reading a child's final output, run `hc kill <t>; hc rm <t>` immediately so idle agents do not pile up and consume memory/CPU. Keep a child on standby **only** when you explicitly expect another round with that exact agent (e.g. pending review fixes or imminent follow-up). Use `--rm` on one-shot commands/builds (`hc run --bg --rm …`) when you do not need to read their screen afterward. Never kill/rm terminals you did not start (check `parent` via `hc ls --all --json`).
 
 - **Always `--bg` for agents.** Without it their whole screen streams into your output.
 - Run agents **interactively**, never `pi -p` or another one-shot print mode.

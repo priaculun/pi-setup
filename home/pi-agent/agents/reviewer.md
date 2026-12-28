@@ -3,7 +3,7 @@ name: "reviewer"
 display_name: "Reviewer"
 description: "Code review agent. Use it to review a diff, PR, or set of files for real correctness and security bugs (not style). Give it the files/diff to review and the intended behavior/contract. Returns a list of concrete bugs with file, line/function, failing scenario, and suggested fix. Read-only: never edits files."
 tools: "read, bash, grep, find, ls"
-model: "ontoken/gpt-6.1-sol"
+model: "ontoken/gpt-6.1-terra"
 thinking: "medium"
 extensions: false
 ---

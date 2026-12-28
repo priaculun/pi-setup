@@ -1,4 +1,6 @@
 {
+  "collapseChangelog": true,
+  "quietStartup": true,
   "packages": [
     "npm:pi-quiet-tools",
     "npm:pi-codebase-memory-mcp",
@@ -8,7 +10,6 @@
         "-dist/index.js"
       ]
     },
-    "npm:pi-web-access",
     "npm:pi-ayu-themes",
     "npm:pi-schedule-prompt",
     "npm:@tintinweb/pi-tasks",
@@ -20,9 +21,15 @@
     "npm:@sveltejs/pi",
     "npm:@plannotator/pi-extension",
     "npm:pi-advisor-flow",
-    "npm:billion-context"
+    "npm:billion-context",
+    "npm:@dietrichgebert/ponytail",
+    "npm:modern-web-guidance"
   ],
   "theme": "ayu-dark",
-  "defaultProvider": "ontoken",
-  "defaultModel": "auto"
+  "defaultProvider": "magpie",
+  "defaultModel": "workbuddy-ai/minimax-m4",
+  "hideThinkingBlock": true,
+  "modelThinkingLevels": {
+    "magpie/workbuddy-ai/deepseek-v4.1-flash-sg": "max"
+  }
 }

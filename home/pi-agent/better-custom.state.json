@@ -1,3 +1,5 @@
 {
-  "autoThinking": true
+  "autoThinking": false,
+  "autoThinkingFallback": "max",
+  "allowExtendedEffort": true
 }

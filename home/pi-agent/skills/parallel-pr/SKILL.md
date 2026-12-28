@@ -15,72 +15,146 @@ Never sleep or poll — `hc wait` is the only way to wait.
 
 ## Coordinator
 
+### Concurrent work and continuity
+
+- **One active coordinator per repository** across all worktrees and sessions (extra discussion/planning
+  tabs stay read-only). Hand off ownership explicitly when switching sessions.
+- **Shared task record (Corral Board + PR Flow):** use **Corral Board** (`corral-board` CLI, `corral-board` skill) as the persistent task/todo record across sessions and **PR Flow** (Herdr right panel) for live PR CI/review/deploy visibility. Map delivery status directly to Corral columns:
+  `todo` (Backlog/user todos) → `doing` (In Progress, linked to worker `hc` terminal) → `build` (PR CI running or post-merge Actions deploy) → `review` (Green CI, in review/merge queue) → `others` (Waiting on user `pr-gate approve`/blocker) → `done` (Merged + deployed/verified + `hc` closed).
+  Keep `- [ ]` / `- [x]` subtasks in card `notes` (`corral-board check`), update the card **at every real transition** (never just on creation), and record new ideas immediately as separate `todo` cards instead of expanding an active PR.
+- **Reconcile on startup, handoff, and before finishing:** run `corral-board next` alongside `pr-gate list` and `gh pr list --state merged`. Always inspect `[unscoped]` user-created cards in `todo` and `STALE:no-live-agent` cards in `doing`, plus local/remote branches without PRs (match against PR history because squash merges fool `git branch --no-merged`), dirty worktrees, merged PRs still pending deployment in PR Flow, and stale child terminals (`hc ls --all`; close only finished/unused terminals you own or confirmed during handoff).
+- **Pre-spawn check & WIP:** check active task scopes, shared contracts/migrations, and runtime resources
+  before spawning. Keep WIP small — start with **2 active implementation workers** (add a 3rd only when
+  CI and review keep up).
+- **Freeze agreed scope:** once acceptance criteria are agreed, fix blockers needed to meet them in the
+  active PR and queue unrelated additions as follow-up tasks.
+- **Verify merged dependencies:** before dispatching work that depends on predecessor code, verify the
+  predecessor PR is `MERGED` on `origin/<base>` (a Corral `review` or `build` column does not mean merged).
+- **Single dispatcher & no gate bypass:** coordinator owns worktree creation (`git worktree add`), `hc` dispatch, and `pr-gate merge`. Link every spawned worker card with `corral-board link <id> <t>` (sets `corral.task=<id>` so it shows live inside Corral); do not use Corral's UI worktree/launch actions or PR Flow's merge button to bypass `pr-gate`. Link GitHub issues in PR bodies with `Refs #<n>` (or `Closes #<n>` only when merge completes the issue) so PR Flow surfaces them automatically.
+- **Close unused `hc` agents:** keep an `hc` child on standby **only** while another round is expected
+  (e.g. a worker with an open PR awaiting review/rebase, or a reviewer awaiting an imminent fix round).
+  Close one-shot `planner` and finished `reviewer` terminals as soon as their output/verdict is recorded,
+  and close workers immediately after their PR is `MERGED`, closed/abandoned, or superseded
+  (`hc kill <t>; hc rm <t>`). Only ever kill/rm terminals you started (or explicitly confirmed unused).
+- **Track through release:** distinguish worker done (PR ready), integration done (merged), and release
+  done (deployed & verified, when in scope and authorized by project release rules).
+
 1. **Plan for no overlap.** Break the request into tasks. For each, list the files/modules
    it will likely touch (`cbm_search_graph`, `cbm_trace_path`). Tasks sharing files run
-   **sequentially**, not in parallel. Keep 2–4 workers at a time.
+   **sequentially**, not in parallel.
    The `planner` template does this step read-only when the shape is unclear:
    `hc run --bg --name plan --cwd <repo> planner "<goal>"`
 2. **IDs.** Task `T12` → branch `t12-<slug>` → hc terminal `t12` → PR title `T12: …`.
-3. **Spawn a worker.** One worktree per task, created by you (not by the agent):
+3. **Spawn a worker.** One worktree per task, created by you (not by the agent), off `origin/<base>` (default `main`):
    ```bash
    git fetch origin
-   git worktree add ../<repo>-t12 -b t12-<slug> origin/main
+   git worktree add ../<repo>-t12 -b t12-<slug> origin/<base>
    hc run --bg --name t12 --cwd ../<repo>-t12 worker "<task spec: goal, files in scope, out of scope, acceptance criteria>. Report with hc send $HC_TERMINAL_ID"
+   corral-board move <card-id> doing && corral-board link <card-id> t12 --branch t12-<slug>
    ```
    The `$HC_TERMINAL_ID` in that string is expanded by **your** shell into your own address, so the
    worker gets a literal terminal to report to. Do not rely on a template to do this: a template body
-   is a static file and would expand to the worker's own id.
+   is a static file and would expand to the worker's own id. Check `first_message.sent` on launch;
+   if `false`, `hc read t12` first before resending.
    `worker` is a template in `~/.config/herdr-core/templates/` (`hc templates` lists them with
    their command). Without a template, start the agent explicitly and wait for readiness first:
    ```bash
-   hc run --bg --name t12 --cwd ../<repo>-t12 pi --model ontoken/glm-5.3
+   hc run --bg --name t12 --cwd ../<repo>-t12 pi --model <model>
    hc wait t12
    hc send t12 "<task spec>. Follow the parallel-pr skill as worker."
    ```
-   Short tasks without CI babysitting may use a subagent with `isolation: "worktree"` instead.
-4. **Monitor** with `hc ls` / `hc get t12`. Do not poll in a loop: `hc wait t12` returns when the
-   worker stops working, and a child's report arrives in your input as `<hc from="t12 worker">…</hc>`.
-   Ask the user before answering an agent's approval dialog (`status: blocked`).
-5. **Review** each PR whose CI is green (see Reviewer). Use the `reviewer` template/agent so the
-   reviewing model differs from the worker's.
-6. **Merge** in queue order (oldest first), one at a time:
+   Short tasks that do not need multi-turn CI or rebase babysitting may use a subagent with
+   `isolation: "worktree"` instead (still subject to PR, CI, and `pr-gate`).
+4. **Monitor** with `hc ls` / `hc get t12`. Never poll in a loop: use `hc wait --children any`
+   (start reviewing as soon as one worker finishes) or `hc wait --children all`. Run **one `hc wait`
+   per tool call** (never in a shell loop — `<hc from="t12 worker">…</hc>` arrives only after your
+   tool call ends). Ask the user before answering an agent's approval dialog (`status: blocked`).
+5. **Review** each PR whose CI is green (see Reviewer): move the card (`corral-board move <card-id> review`)
+   and use the `reviewer` template/agent so the reviewing model differs from the worker's.
+   - Keep the worker on standby only until its PR is merged (or closed/superseded). On `changes`, forward
+     findings via `hc send t12 "..."`, wait for fix + green CI, then re-review. After **3 review-fix rounds**,
+     stop and escalate to the user.
+   - Close one-shot `planner` and finished `reviewer` terminals (`hc kill <t>; hc rm <t>`) once their
+     output or final `pr-gate review` verdict is recorded, unless an immediate fix/rebase re-review round is pending.
+   - For a **pure-rebase re-review** (no new feature changes), give the reviewer `OLD_BASE..OLD_HEAD`
+     and `NEW_BASE..NEW_HEAD` so it can verify with `git range-diff` + test results instead of re-reading
+     from scratch (fall back to full review if conflicts were resolved, patches changed, or old commits are unavailable).
+6. **Merge** in FIFO queue order (respecting dependencies; urgent fixes may jump ahead while still
+   passing every `pr-gate` check — account for any approved `high`-risk PR that would need re-rebase
+   and re-approval), one at a time:
    ```bash
    pr-gate list          # overview: risk, CI, behind, review
    pr-gate merge <pr>    # refuses unless every check passes
    ```
-   After each merge, tell remaining workers: `git fetch && git rebase origin/main && git push --force-with-lease`,
-   wait for CI, then the PR needs a fresh review (review is bound to the head SHA).
-   - **low / medium**: coordinator merges after the review approves.
-   - **high**: stop. Tell the user: "PR #N is high risk (<reason>). Approve with `pr-gate approve N`."
+   - **Head-of-line rebase:** after a merge, tell **only the next PR in queue** (not every open PR) to
+     `git fetch && git rebase origin/<base> && git push --force-with-lease`, wait for CI, and re-review
+     (review is bound to the head SHA). This avoids $O(N^2)$ rebases and self-hosted runner CI stampedes.
+   - **low / medium**: coordinator merges after CI is green and the review approves.
+   - **high**: keep FIFO order, but ask for human approval **only once the PR is at the front of the queue**
+     (`behind = 0`, CI green, final review approved at head SHA) so `pr-gate approve` is not invalidated by
+     later rebases. Move the card to `others` (`corral-board move <card-id> others --note "Waiting: pr-gate approve N"`)
+     and tell the user: "PR #N is high risk (<reason>). Approve with `pr-gate approve N`."
      Never approve on the user's behalf.
-7. **Cleanup** after merge: `hc kill t12`, `hc rm t12`, then `git worktree remove ../<repo>-t12`.
+7. **Cleanup** after verifying the PR is `MERGED` and worktree `HEAD` matches the merged PR head SHA
+   (`gh pr view <pr> --json state,headRefOid`) — and also run terminal cleanup immediately if a task/PR is
+   closed, abandoned, or superseded:
+   - `hc kill t12; hc rm t12` (and close any finished reviewer/planner terminals still left running).
+   - Update Corral Board: `corral-board unlink <card-id> t12` and move to `build` (if post-merge Actions
+     deploy is still running in PR Flow) or `done` (`corral-board move <card-id> done --note "Merged PR #N"`),
+     then run `corral-board next` before picking the next task or finishing.
+   - Check `git -C ../<repo>-t12 status --short` and inspect ignored files (`git -C ../<repo>-t12 status --short --ignored=matching`)
+     for local work/artifacts — if unexpected edits or files remain, keep the worktree and report to the
+     user (clean only known copied `.env*` files if safe).
+   - Remove normally first: `git worktree remove ../<repo>-t12` (do not default to `--force`).
+   - Delete local branch only after confirming identity + SHA match (squash-merge makes `-d` refuse):
+     `git branch -D t12-<slug>`.
 
 ## Worker
 
 - Work only inside your worktree, on your branch. Never touch the main checkout or another worktree.
 - Setup: copy untracked env files from the main checkout if needed (`.env*`), install deps,
-  use a unique dev-server port (e.g. 3000 + task number).
-- Small focused commits. Run tests/lint/typecheck locally before pushing.
-- Open the PR early: `git push -u origin HEAD` then `gh pr create --fill --title "T12: …"` (draft while WIP).
-- **Done = all of:** PR open & not draft, CI green, branch up to date with `origin/main`
-  (`pr-gate check <pr>` shows only `review` failing), and a summary sent to the coordinator.
+  use a unique dev-server port (e.g. 3000 + task number) and isolated local DB/schema if running migrations.
+- Small focused commits. Run tests/lint/typecheck locally **before** pushing (avoid noisy WIP pushes
+  that overload self-hosted CI runners).
+- Open the PR when ready (or as draft only if explicitly needed): `git push -u origin HEAD` then
+  `gh pr create --base <base> --fill --title "T12: …"`.
+- **Ready for review / queue = all of:** PR open & not draft, no merge conflicts, CI green
+  (≥1 `SUCCESS`, none failed/pending/unknown), and a summary sent to the coordinator (`pr-gate check <pr>`
+  has `state`, `conflicts`, and `ci` green; `review`, `human` for high-risk, or `uptodate` if `<base>`
+  moved mid-CI may still fail — the coordinator handles rebasing when it is your turn to merge).
   Your task text carries the coordinator's address; if it does not, use your parent:
   `hc send "$(hc get "$HC_TERMINAL_ID" --json | jq -r .parent)" "<summary>"` —
   never `hc send $HC_TERMINAL_ID`, that is your own terminal.
-- CI red → fix and push. After **3 failed fix attempts**, stop and report the failure + logs.
-- Conflicts → `git fetch && git rebase origin/main`, resolve, re-test, `git push --force-with-lease`.
-- Never: merge, push to main, plain `--force`, edit `review:*`/`human:*` labels, run `pr-gate approve`.
+- After reporting ready, **do not auto-rebase** whenever `<base>` moves — wait for the coordinator to tell
+  you it is your turn in the merge queue.
+- **CI diagnosis:**
+  - `none` or `no-pass` (all `SKIPPED`/`NEUTRAL`): check merge conflicts (GitHub skips triggering CI on
+    conflicted PRs), workflow triggers/path filters, or missing CI registration.
+  - `pending` / queued too long or infra errors (runner offline, OOM, network flake): do **not** burn the
+    3-attempt code-fix budget with speculative pushes — stop and report the infra blocker with logs.
+  - Code failure (`failed`): fix locally, re-test, and push. After **3 failed code-fix attempts**, stop and
+    report the failure + logs.
+- Conflicts / coordinator rebase request → `git fetch && git rebase origin/<base>`, resolve, re-test,
+  `git push --force-with-lease`.
+- Never: merge, push to `<base>`, plain `--force`, edit `review:*`/`human:*` labels, run `pr-gate approve`.
 
 ## Reviewer
 
-1. Read the diff and the task's acceptance criteria: `gh pr diff <pr>`, `gh pr view <pr>`.
-   `pr-gate risk <pr>` shows the computed risk.
-2. Look for correctness/security bugs, missing tests, scope creep, and overlap with other
+1. Read and note the **literal** 40-char head SHA **before** reading the diff:
+   `gh pr view <pr> --json headRefOid -q .headRefOid`
+   Then read the acceptance criteria, diff, and computed risk: `gh pr view <pr>`, `gh pr diff <pr>`, `pr-gate risk <pr>`.
+2. Hunt for correctness/security bugs, missing tests, scope creep, and overlap with other
    open PRs (`gh pr list`, compare touched files).
-3. Record the verdict (binds to the current head SHA; any new push invalidates it):
+   - For a **pure-rebase re-review**, if given `OLD_BASE..OLD_HEAD` and `NEW_BASE..NEW_HEAD` and commits are
+     reachable, run `git range-diff OLD_BASE..OLD_HEAD NEW_BASE..NEW_HEAD`, check interactions with the new
+     base commits, and verify test results. If conflicts were resolved, patches changed, or old commits are
+     missing, do a full review.
+3. Record the verdict pinned to the **literal** SHA you read (do not rely on a shell variable persisting
+   across tool calls; use `--body-file <file>` for long findings; if `--sha` fails because head moved,
+   re-read the delta and record again):
    ```bash
-   pr-gate review <pr> approve --body "<summary>"                 # optionally --risk high
-   pr-gate review <pr> changes --body "<findings: file:line, problem, fix>"
+   pr-gate review <pr> approve --sha <head-sha> --body "<summary>"             # optionally --risk medium|high
+   pr-gate review <pr> changes --sha <head-sha> --body "<findings: file:line, problem, fix>"
    ```
    Raise risk (`--risk medium|high`) when the change is riskier than its paths suggest
    (e.g. behaviour change in a hot path, data loss potential). You can raise, never lower.
@@ -91,7 +165,10 @@ Never sleep or poll — `hc wait` is the only way to wait.
 |---|---|---|
 | low | docs/tests only, or ≤100 changed lines with no sensitive/dependency paths | coordinator |
 | medium | dependency files, or 101–400 lines | coordinator (user notified) |
-| high | sensitive paths (auth, session, payment, billing, crypto, migrations, SQL, CI workflows, Docker, infra, `.env`), >400 lines, no CI, or raised by reviewer | user approves, then `pr-gate merge` |
+| high | sensitive paths (auth, session, payment, billing, crypto, migrations, SQL, CI workflows, Docker, infra, `.env`), >400 lines, or raised by reviewer | user approves, then `pr-gate merge` |
+
+CI is enforced independently across all tiers: `pr-gate` requires at least one `SUCCESS` check with no
+failed or pending checks (`none` and all-`SKIPPED`/`NEUTRAL` block merge).
 
 Repos can add sensitive paths in `.github/risk-paths` (base branch), one per line:
 `high <ERE>` or `medium <ERE>`. First use in a repo: `pr-gate init` (creates labels).

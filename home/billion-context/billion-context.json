@@ -1,0 +1,11 @@
+{
+  "pi": {
+    "subagents": {
+      "agents": {
+        "reviewer": {
+          "model": "ontoken/gpt-6.1-terra"
+        }
+      }
+    }
+  }
+}

@@ -42,7 +42,8 @@ Usage: pr-gate [-R owner/repo] <command> [args]
   merge   <pr>                  check, then squash-merge pinned to head SHA
   list                          Status table of all open PRs
   review  <pr> approve|changes --body TEXT|--body-file F [--risk low|medium|high]
-                                Reviewer verdict, bound to the current head SHA
+                                [--sha SHA] Reviewer verdict, bound to the current
+                                head SHA; --sha refuses when the head moved
   approve <pr>                  HUMAN ONLY: approve a high-risk PR at its head SHA
 EOF
 }
@@ -133,12 +134,9 @@ compute_risk() {
 	if [ -n "$rv_risk" ] && [ "$(rank "$rv_risk")" -gt "$(rank "$RISK")" ]; then
 		RISK=$rv_risk RISK_WHY="$RISK_WHY; raised to $rv_risk by reviewer"
 	fi
-	if [ "$(pj '.statusCheckRollup | length')" -eq 0 ] && [ "$RISK" != high ]; then
-		RISK=high RISK_WHY="$RISK_WHY; no CI checks on this repo"
-	fi
 }
 
-# Sets CI to green|pending|failed|none.
+# Sets CI to green|pending|failed|none|no-pass.
 ci_state() {
 	CI=$(pj '
 		.statusCheckRollup as $c
@@ -148,6 +146,9 @@ ci_state() {
 		        or ($s | IN("FAILURE","ERROR"))) then "failed"
 		  elif any($c[]; (.status != null and .status != "COMPLETED")
 		      or ((.state // "") | IN("PENDING","EXPECTED"))) then "pending"
+		  elif any($c[]; ((.status == "COMPLETED") and (((.conclusion // "") | IN("SUCCESS","SKIPPED","NEUTRAL")) | not))
+		      or ((.status == null) and (((.state // "") == "SUCCESS") | not))) then "failed"
+		  elif (any($c[]; (.conclusion // "") == "SUCCESS" or (.state // "") == "SUCCESS") | not) then "no-pass"
 		  else "green" end')
 }
 
@@ -172,6 +173,7 @@ run_checks() {
 	ci_state
 	case "$CI" in
 	green) report ok ci "all checks green" ;;
+	no-pass) report fail ci "no passing check (all skipped/neutral)" ;;
 	*) report fail ci "$CI" ;;
 	esac
 
@@ -242,7 +244,7 @@ cmd_merge() {
 	[ "$RISK" != low ] && notify "PR #$n merged ($RISK)" "$(pj .title)"
 	others=$(gh pr list -R "$REPO" --base "$base" --json number,headRefName --jq '.[] | "#\(.number) \(.headRefName)"')
 	if [ -n "$others" ]; then
-		echo "Open PRs on $base must now rebase onto origin/$base and re-run CI:"
+		echo "Rebase ONLY the next PR in queue onto origin/$base and re-run CI (open PRs):"
 		printf '%s\n' "$others" | sed 's/^/  /'
 	fi
 }
@@ -267,19 +269,27 @@ cmd_list() {
 }
 
 cmd_review() {
-	local n="$1" verdict="${2:-}" body="" risk="" ; shift 2 || die "usage: review <pr> approve|changes --body TEXT"
+	local n="$1" verdict="${2:-}" body="" risk="" want="" ; shift 2 || die "usage: review <pr> approve|changes --body TEXT"
 	case "$verdict" in approve | changes) ;; *) die "verdict must be approve or changes" ;; esac
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--body) body="$2"; shift 2 ;;
 		--body-file) body=$(cat "$2"); shift 2 ;;
 		--risk) risk="$2"; shift 2 ;;
+		--sha)
+			[ $# -ge 2 ] && [[ "${2:-}" =~ ^[0-9a-fA-F]{7,40}$ ]] || die "--sha requires a 7–40 char hex SHA"
+			want="$2"; shift 2 ;;
 		*) die "unknown option $1" ;;
 		esac
 	done
 	[ -n "$body" ] || die "--body or --body-file is required (summarise findings)"
 	case "$risk" in "" | low | medium | high) ;; *) die "--risk must be low|medium|high" ;; esac
 	load_pr "$n"; SHA=$(pj .headRefOid)
+	if [ -n "$want" ]; then
+		want=$(tr 'ABCDEF' 'abcdef' <<<"$want"); SHA_LC=$(tr 'ABCDEF' 'abcdef' <<<"$SHA")
+		[ "$SHA_LC" = "$want" ] || [ "${SHA_LC:0:${#want}}" = "$want" ] ||
+			die "head moved: you reviewed ${want:0:12}, current head is ${SHA:0:12} — re-read the delta and record again"
+	fi
 	[ -z "$risk" ] && risk=low   # "low" = no raise; computed risk still applies
 	ensure_labels
 	gh pr comment "$n" -R "$REPO" --body "$(printf '%s\n\n<!-- %s sha=%s verdict=%s risk=%s -->' "$body" "$REVIEW_MARK" "$SHA" "$verdict" "$risk")" >/dev/null

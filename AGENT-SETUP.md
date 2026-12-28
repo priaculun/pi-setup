@@ -10,8 +10,8 @@ Follow the steps in order. Do not improvise around failures; report them.
 - Never commit `secrets.env`, `*.bak-*`, or anything under `~/.pi/agent/{sessions,git,npm/node_modules}`.
 - Do not edit files under `~/.pi/agent` by hand to "make it work" — fix the repo and re-run `apply`.
 - Ask the user before: `reset`, `apply --force`, `capture --prune`, `secrets push`, installing extra system packages.
-- `capture` only copies the providers in `PI_CAPTURE_PROVIDERS` (default `ontoken`); other providers
-  stay local to the machine. Widen it explicitly, never by habit.
+- `capture` defaults to providers already in the template. `PI_CAPTURE_PROVIDERS` replaces that list.
+  Check for missing providers before publishing from a different machine.
 - `models.json` is merged by provider name on render, so local-only providers survive `apply`.
   Do not hand-edit the template to add one — widen `PI_CAPTURE_PROVIDERS` instead.
 - Files written by other tools are **not** managed here (do not copy them in):
@@ -38,7 +38,7 @@ First run the read-only check: `./bootstrap.sh --check` / `bootstrap.ps1 -Check`
 node scripts/setup.mjs secrets check     # names only, never values
 ```
 
-Missing secrets do not break anything: that template is skipped and `doctor` reports an error.
+Missing model credentials or local model drift stop the render before it changes the default model. Other templates with missing secrets are skipped. Check `doctor` for errors.
 
 ## 2b. Replace an existing Pi setup (only if the user asked for a clean install)
 
@@ -67,14 +67,17 @@ node scripts/setup.mjs reset              # refuses while any pi process is runn
 ./bootstrap.sh          # or: node scripts/setup.mjs apply
 ```
 
-`apply` = render files → `pi update --extensions` (installs all packages from `settings.json`)
-→ link `pi` into `~/.local/bin` (hc's PATH) → `hc --version` check, codebase-memory config → `doctor`.
+`apply` links `pi` into `~/.local/bin` for hc, renders the profile, installs missing shared skills and restores direct npm versions and Git commits from `packages.lock.json`. It then checks hc, configures codebase-memory and runs `doctor`.
+
+Check `/advisor-settings` on the destination before working with private projects. The source
+profile enables automatic reviews, full Git context, tracked and untracked files, and outcome logging.
+The default model and hc worker require connectivity to the private Magpie router.
 
 ## 4. Verify
 
 ```sh
 node scripts/setup.mjs doctor           # must end with "0 error(s)"
-pi list                                 # 16 packages
+pi list                                 # 17 packages
 hc templates                            # worker, reviewer, planner
 hc server status                        # core running; `hc ls` lists terminals
 pi -p --no-session "say ok"             # model + key work

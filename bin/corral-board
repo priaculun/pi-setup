@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""CLI helper for Herdr Corral Board (~/.config/herdr-app/corral/board.json).
+
+Uses flock + compare-and-swap retry + backups matching Corral's schema v1,
+so agents and the Corral UI stay in sync without clobbering edits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_COLUMNS = [
+    {"id": "todo", "name": "To do"},
+    {"id": "doing", "name": "In progress"},
+    {"id": "review", "name": "Review"},
+    {"id": "others", "name": "Waiting on others"},
+    {"id": "build", "name": "Waiting on build"},
+    {"id": "parked", "name": "Parked"},
+    {"id": "done", "name": "Done"},
+]
+
+COLUMN_ALIASES = {
+    "waiting": "others",
+    "blocked": "others",
+    "to-do": "todo",
+    "in-progress": "doing",
+    "in_progress": "doing",
+}
+
+MAX_BACKUPS = 50
+CAS_RETRIES = 5
+
+
+def herdr_home() -> Path:
+    return Path(os.environ.get("HERDR_APP_HOME") or (Path.home() / ".config" / "herdr-app"))
+
+
+def corral_dir() -> Path:
+    return herdr_home() / "corral"
+
+
+def board_file() -> Path:
+    return corral_dir() / "board.json"
+
+
+def empty_board() -> dict[str, Any]:
+    return {
+        "schema": 1,
+        "columns": [dict(c) for c in DEFAULT_COLUMNS],
+        "tasks": [],
+        "archive": [],
+        "prefs": {"confirmDone": True},
+    }
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def new_id(prefix: str = "t") -> str:
+    # Matches Corral's base36 timestamp + random id style
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    n = now_ms()
+    ts = []
+    while n:
+        n, r = divmod(n, 36)
+        ts.append(chars[r])
+    ts_str = "".join(reversed(ts)) or "0"
+    rand = "".join(chars[secrets.randbelow(36)] for _ in range(4))
+    return f"{prefix}_{ts_str}_{rand}"
+
+
+def detect_git_context(cwd: str | None = None) -> tuple[str | None, str | None, str | None]:
+    """Return (canonical_repo_root, worktree_root, branch) for cwd."""
+    cwd = cwd or os.getcwd()
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.strip()
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.strip()
+        branch = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout.strip() or None
+        common_path = Path(common).resolve()
+        repo = str(common_path.parent) if common_path.name == ".git" else str(Path(top).resolve())
+        worktree = str(Path(top).resolve())
+        return repo, worktree, branch
+    except Exception:
+        return None, None, None
+
+
+def hc_terminals() -> dict[str, dict[str, Any]]:
+    """Best-effort map of address -> terminal info from hc."""
+    try:
+        res = subprocess.run(
+            ["hc", "ls", "--all", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        data = json.loads(res.stdout)
+        items = data if isinstance(data, list) else data.get("terminals", [])
+        out: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if isinstance(item, dict) and item.get("address"):
+                out[item["address"]] = item
+        return out
+    except Exception:
+        return {}
+
+
+def hc_label(address: str, kv: str) -> None:
+    try:
+        subprocess.run(
+            ["hc", "label", address, kv],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def normalize_board(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return empty_board()
+    b = dict(raw)
+    b.setdefault("schema", 1)
+    if not isinstance(b.get("columns"), list) or not b["columns"]:
+        b["columns"] = [dict(c) for c in DEFAULT_COLUMNS]
+    if not isinstance(b.get("tasks"), list):
+        b["tasks"] = []
+    if not isinstance(b.get("archive"), list):
+        b["archive"] = []
+    if not isinstance(b.get("prefs"), dict):
+        b["prefs"] = {"confirmDone": True}
+    return b
+
+
+def read_board() -> dict[str, Any]:
+    p = board_file()
+    if not p.exists():
+        return empty_board()
+    return normalize_board(json.loads(p.read_text("utf-8")))
+
+
+def write_backup(before_bytes: bytes) -> None:
+    bdir = corral_dir() / "backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%f")[:-3] + "Z"
+    (bdir / f"board-{stamp}.json").write_bytes(before_bytes)
+    existing = sorted(bdir.glob("board-*.json"))
+    for old in existing[:-MAX_BACKUPS]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def mutate_board(fn: Callable[[dict[str, Any]], Any]) -> Any:
+    """Apply fn(board) with flock + CAS retry + backup + atomic replace."""
+    cdir = corral_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    lock_path = cdir / ".cli.lock"
+    bpath = board_file()
+
+    with open(lock_path, "a+") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            for attempt in range(CAS_RETRIES):
+                before_bytes = bpath.read_bytes() if bpath.exists() else None
+                board = normalize_board(json.loads(before_bytes.decode("utf-8"))) if before_bytes else empty_board()
+                result = fn(board)
+                after_bytes = (json.dumps(board, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+                fd, tmp_name = tempfile.mkstemp(prefix=".board-", suffix=".tmp", dir=str(cdir))
+                try:
+                    with os.fdopen(fd, "wb") as tmp_fp:
+                        tmp_fp.write(after_bytes)
+                        tmp_fp.flush()
+                        os.fsync(tmp_fp.fileno())
+
+                    # shortcut: POSIX lacks atomic compare-and-swap rename against non-flock UI
+                    # writers; re-checking bytes before os.replace shrinks the race window to
+                    # microseconds and Corral UI also retries CAS + keeps backups.
+                    current_bytes = bpath.read_bytes() if bpath.exists() else None
+                    if current_bytes != before_bytes:
+                        os.unlink(tmp_name)
+                        time.sleep(0.03 * (attempt + 1))
+                        continue
+
+                    if before_bytes is not None:
+                        write_backup(before_bytes)
+                    os.replace(tmp_name, bpath)
+                    return result
+                except BaseException:
+                    if os.path.exists(tmp_name):
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                    raise
+            raise RuntimeError("Board changed concurrently during write after retries; retry command.")
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_column(board: dict[str, Any], name: str) -> str:
+    low = name.strip().lower()
+    low = COLUMN_ALIASES.get(low, low)
+    cols = board.get("columns", [])
+    for c in cols:
+        if str(c.get("id", "")).lower() == low or str(c.get("name", "")).lower() == low:
+            return str(c["id"])
+    valid = ", ".join(str(c["id"]) for c in cols)
+    raise SystemExit(f"Unknown column '{name}'. Valid: {valid}")
+
+
+def find_task(board: dict[str, Any], task_id: str) -> dict[str, Any]:
+    matches = [t for t in board["tasks"] if t.get("id") == task_id]
+    if len(matches) == 1:
+        return matches[0]
+    prefix_matches = [t for t in board["tasks"] if str(t.get("id", "")).startswith(task_id)]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0]
+    if len(prefix_matches) > 1:
+        ids = ", ".join(t["id"] for t in prefix_matches)
+        raise SystemExit(f"Ambiguous task id prefix '{task_id}': {ids}")
+    raise SystemExit(f"Task not found: {task_id}")
+
+
+def parse_checklist(notes: str) -> tuple[list[tuple[int, bool, str]], int, int]:
+    """Return (items=[(line_idx, checked, text)], done_count, total_count)."""
+    items: list[tuple[int, bool, str]] = []
+    for idx, line in enumerate((notes or "").splitlines()):
+        stripped = line.lstrip()
+        if stripped.startswith("- [ ] "):
+            items.append((idx, False, stripped[6:].strip()))
+        elif stripped.startswith("- [x] ") or stripped.startswith("- [X] "):
+            items.append((idx, True, stripped[6:].strip()))
+    done = sum(1 for _, ok, _ in items if ok)
+    return items, done, len(items)
+
+
+def task_matches_repo(task: dict[str, Any], active_repo: str | None, show_all: bool) -> bool:
+    if show_all or not active_repo:
+        return True
+    task_repo = task.get("repo")
+    if not task_repo:
+        return True  # Always include unscoped/manual Corral UI cards so user todos are never missed
+    return os.path.realpath(str(task_repo)) == os.path.realpath(active_repo)
+
+
+def format_task_line(task: dict[str, Any], terms: dict[str, dict[str, Any]], active_repo: str | None) -> str:
+    tid = task.get("id", "?")
+    col = task.get("column", "?")
+    title = task.get("title", "").strip()
+    _, done, total = parse_checklist(task.get("notes", ""))
+    tags: list[str] = []
+    if total:
+        tags.append(f"todo:{done}/{total}")
+    task_repo = task.get("repo")
+    if not task_repo:
+        tags.append("unscoped")
+    elif active_repo and os.path.realpath(str(task_repo)) != os.path.realpath(active_repo):
+        tags.append(f"repo:{Path(str(task_repo)).name}")
+    if task.get("branch"):
+        tags.append(f"br:{task['branch']}")
+
+    agents = task.get("agents") or []
+    live_agents = []
+    for a in agents:
+        addr = a.get("address")
+        if not addr:
+            continue
+        tinfo = terms.get(addr)
+        if tinfo and tinfo.get("state") == "live":
+            st = tinfo.get("status")
+            st_label = st.get("state") if isinstance(st, dict) else (st or "live")
+            live_agents.append(f"{addr}({st_label})")
+        else:
+            live_agents.append(f"{addr}(ended)")
+    if live_agents:
+        tags.append("agents:" + ",".join(live_agents))
+    elif col == "doing":
+        tags.append("STALE:no-agent")
+
+    suffix = f"  [{' | '.join(tags)}]" if tags else ""
+    return f"{tid}  [{col}]  {title}{suffix}"
+
+
+def warn_if_other_repo(task: dict[str, Any], active_repo: str | None) -> None:
+    task_repo = task.get("repo")
+    if active_repo and task_repo and os.path.realpath(str(task_repo)) != os.path.realpath(active_repo):
+        print(
+            f"warning: task {task.get('id')} belongs to repo {task_repo} (current repo: {active_repo})",
+            file=sys.stderr,
+        )
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    board = read_board()
+    active_repo, _, _ = detect_git_context()
+    terms = hc_terminals()
+    col_filter = resolve_column(board, args.col) if args.col else None
+
+    tasks = []
+    other_count = 0
+    for t in board["tasks"]:
+        if col_filter and t.get("column") != col_filter:
+            continue
+        if task_matches_repo(t, active_repo, args.all):
+            tasks.append(t)
+        else:
+            if t.get("column") != "done":
+                other_count += 1
+
+    if args.json:
+        print(json.dumps({"active_repo": active_repo, "tasks": tasks, "other_repo_open": other_count}, indent=2))
+        return
+
+    if not tasks:
+        scope = "all repos" if args.all or not active_repo else f"{Path(active_repo).name} (+unscoped)"
+        msg = f"No tasks in Corral Board ({scope})."
+        if other_count:
+            msg += f" ({other_count} open in other repos; use --all)"
+        print(msg)
+        return
+
+    for t in tasks:
+        print(format_task_line(t, terms, active_repo))
+    if other_count:
+        print(f"({other_count} open task(s) in other repos hidden; pass --all to view)")
+
+
+def cmd_next(args: argparse.Namespace) -> None:
+    board = read_board()
+    active_repo, _, _ = detect_git_context()
+    terms = hc_terminals()
+    order = ["doing", "others", "review", "build", "todo"]
+    col_names = {c["id"]: c.get("name", c["id"]) for c in board.get("columns", [])}
+
+    grouped: dict[str, list[dict[str, Any]]] = {k: [] for k in order}
+    other_open = 0
+    for t in board["tasks"]:
+        col = t.get("column")
+        if col in ("done", "parked"):
+            continue
+        if not task_matches_repo(t, active_repo, args.all):
+            other_open += 1
+            continue
+        grouped.setdefault(col, []).append(t)
+
+    if args.json:
+        print(json.dumps({"active_repo": active_repo, "groups": grouped, "other_repo_open": other_open}, indent=2))
+        return
+
+    header_scope = Path(active_repo).name if active_repo and not args.all else "all repos"
+    print(f"Corral Board — {header_scope}")
+    shown = 0
+    for col in order + [k for k in grouped if k not in order]:
+        items = grouped.get(col) or []
+        if not items:
+            continue
+        print(f"\n{col_names.get(col, col)} ({len(items)}):")
+        for t in items:
+            shown += 1
+            print("  " + format_task_line(t, terms, active_repo))
+            cl, done, total = parse_checklist(t.get("notes", ""))
+            unchecked = [txt for _, ok, txt in cl if not ok]
+            if unchecked:
+                print(f"    next todo: {unchecked[0]}" + (f" (+{len(unchecked)-1} more)" if len(unchecked) > 1 else ""))
+    if not shown:
+        print("  (no open actionable tasks)")
+    if other_open:
+        print(f"\n({other_open} open task(s) in other repos; pass --all to view)")
+
+
+def cmd_show(args: argparse.Namespace) -> None:
+    board = read_board()
+    t = find_task(board, args.id)
+    if args.json:
+        print(json.dumps(t, indent=2))
+        return
+    print(f"id:      {t.get('id')}")
+    print(f"title:   {t.get('title')}")
+    print(f"column:  {t.get('column')}")
+    print(f"repo:    {t.get('repo') or '(unscoped)'}")
+    if t.get("branch"):
+        print(f"branch:  {t.get('branch')}")
+    if t.get("worktree"):
+        print(f"worktree:{t.get('worktree')}")
+    if t.get("agents"):
+        print("agents:  " + ", ".join(a.get("address", "?") for a in t["agents"]))
+    print("notes:")
+    print(t.get("notes") or "(empty)")
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    repo, worktree, branch = detect_git_context()
+    if args.unscoped:
+        repo, worktree, branch = None, None, None
+    elif args.repo:
+        repo = os.path.realpath(args.repo)
+    chosen_branch = args.branch or branch
+
+    notes_parts = []
+    if args.notes:
+        notes_parts.append(args.notes.rstrip())
+    for item in args.item or []:
+        notes_parts.append(f"- [ ] {item}")
+    notes = "\n".join(notes_parts)
+
+    def _add(board: dict[str, Any]) -> str:
+        col = resolve_column(board, args.col)
+        tid = new_id("t")
+        ts = now_ms()
+        task: dict[str, Any] = {
+            "id": tid,
+            "title": args.title.strip(),
+            "notes": notes,
+            "column": col,
+            "space": args.space or None,
+            "created": ts,
+            "updated": ts,
+            "agents": [],
+        }
+        if repo:
+            task["repo"] = repo
+        if worktree and worktree != repo:
+            task["worktree"] = worktree
+        if chosen_branch:
+            task["branch"] = chosen_branch
+        if args.agent:
+            task["agents"].append({
+                "address": args.agent,
+                "app": None,
+                "name": args.agent,
+                "space": args.space or None,
+                "started": ts,
+            })
+        board["tasks"].insert(0, task)
+        return tid
+
+    tid = mutate_board(_add)
+    if args.agent:
+        hc_label(args.agent, f"corral.task={tid}")
+    print(tid)
+
+
+def cmd_move(args: argparse.Namespace) -> None:
+    active_repo, _, _ = detect_git_context()
+
+    def _move(board: dict[str, Any]) -> dict[str, Any]:
+        t = find_task(board, args.id)
+        warn_if_other_repo(t, active_repo)
+        col = resolve_column(board, args.col)
+        t["column"] = col
+        t["updated"] = now_ms()
+        if args.note:
+            existing = (t.get("notes") or "").rstrip()
+            t["notes"] = (existing + "\n" if existing else "") + args.note.strip()
+        return t
+
+    t = mutate_board(_move)
+    if t.get("column") == "done" and (t.get("agents") or []):
+        terms = hc_terminals()
+        live = [
+            a["address"]
+            for a in t["agents"]
+            if a.get("address") and terms.get(a["address"], {}).get("state") == "live"
+        ]
+        if live:
+            print(
+                f"warning: {t['id']} moved to done with live hc agent(s): {', '.join(live)} "
+                f"— close unused terminals (`hc kill <t>; hc rm <t>`) and `corral-board unlink {t['id']} <t>`",
+                file=sys.stderr,
+            )
+    print(f"{t['id']} -> {t['column']}")
+
+
+def cmd_note(args: argparse.Namespace) -> None:
+    active_repo, _, _ = detect_git_context()
+
+    def _note(board: dict[str, Any]) -> dict[str, Any]:
+        t = find_task(board, args.id)
+        warn_if_other_repo(t, active_repo)
+        if args.replace:
+            t["notes"] = args.text
+        else:
+            existing = (t.get("notes") or "").rstrip()
+            t["notes"] = (existing + "\n" if existing else "") + args.text
+        t["updated"] = now_ms()
+        return t
+
+    t = mutate_board(_note)
+    print(f"{t['id']} notes updated")
+
+
+def cmd_check(args: argparse.Namespace) -> None:
+    active_repo, _, _ = detect_git_context()
+    mark = "[ ]" if args.uncheck else "[x]"
+
+    def _check(board: dict[str, Any]) -> tuple[str, str]:
+        t = find_task(board, args.id)
+        warn_if_other_repo(t, active_repo)
+        lines = (t.get("notes") or "").splitlines()
+        items, _, _ = parse_checklist(t.get("notes") or "")
+        if not items:
+            raise SystemExit(f"Task {t['id']} has no '- [ ]' checklist items in notes.")
+
+        target = None
+        if args.match.isdigit():
+            idx = int(args.match)
+            if 1 <= idx <= len(items):
+                target = items[idx - 1]
+        if target is None:
+            low = args.match.lower()
+            hits = [it for it in items if low in it[2].lower()]
+            if len(hits) == 1:
+                target = hits[0]
+            elif len(hits) > 1:
+                raise SystemExit(f"Ambiguous checklist match '{args.match}' ({len(hits)} items matched).")
+        if target is None:
+            raise SystemExit(f"Checklist item not found: {args.match}")
+
+        line_idx, _, text = target
+        orig = lines[line_idx]
+        indent = orig[: len(orig) - len(orig.lstrip())]
+        lines[line_idx] = f"{indent}- {mark} {text}"
+        t["notes"] = "\n".join(lines)
+        t["updated"] = now_ms()
+        return t["id"], lines[line_idx].strip()
+
+    tid, updated_line = mutate_board(_check)
+    print(f"{tid}: {updated_line}")
+
+
+def cmd_link(args: argparse.Namespace) -> None:
+    active_repo, worktree, branch = detect_git_context()
+    terms = hc_terminals()
+    tinfo = terms.get(args.agent, {})
+
+    def _link(board: dict[str, Any]) -> str:
+        t = find_task(board, args.id)
+        warn_if_other_repo(t, active_repo)
+        agents = t.setdefault("agents", [])
+        existing = next((a for a in agents if a.get("address") == args.agent), None)
+        if existing:
+            existing["cwd"] = tinfo.get("cwd") or existing.get("cwd")
+        else:
+            agents.append({
+                "address": args.agent,
+                "app": tinfo.get("agent") or None,
+                "name": tinfo.get("name") or args.agent,
+                "space": None,
+                "started": now_ms(),
+                "cwd": tinfo.get("cwd") or None,
+            })
+        if not t.get("repo") and active_repo:
+            t["repo"] = active_repo
+        if args.branch:
+            t["branch"] = args.branch
+        elif not t.get("branch") and branch:
+            t["branch"] = branch
+        if worktree and worktree != t.get("repo"):
+            t["worktree"] = worktree
+        t["updated"] = now_ms()
+        return t["id"]
+
+    tid = mutate_board(_link)
+    hc_label(args.agent, f"corral.task={tid}")
+    print(f"{tid} linked <- {args.agent}")
+
+
+def cmd_unlink(args: argparse.Namespace) -> None:
+    def _unlink(board: dict[str, Any]) -> str:
+        t = find_task(board, args.id)
+        t["agents"] = [a for a in (t.get("agents") or []) if a.get("address") != args.agent]
+        t["updated"] = now_ms()
+        return t["id"]
+
+    tid = mutate_board(_unlink)
+    hc_label(args.agent, "corral.task=")
+    print(f"{tid} unlinked -x- {args.agent}")
+
+
+def cmd_archive(args: argparse.Namespace) -> None:
+    active_repo, _, _ = detect_git_context()
+
+    def _archive(board: dict[str, Any]) -> str:
+        t = find_task(board, args.id)
+        warn_if_other_repo(t, active_repo)
+        board["tasks"] = [x for x in board["tasks"] if x.get("id") != t["id"]]
+        archived = dict(t)
+        archived["archived"] = now_ms()
+        board["archive"].insert(0, archived)
+        return t["id"]
+
+    tid = mutate_board(_archive)
+    print(f"{tid} archived")
+
+
+def cmd_cas_write(args: argparse.Namespace) -> None:
+    """Internal CAS write helper for remote Corral UI (MacBook -> omarchy-lenovo)."""
+    try:
+        after_bytes = base64.b64decode("".join(args.chunks).encode("ascii"), validate=True)
+        json.loads(after_bytes.decode("utf-8"))
+    except Exception as exc:
+        print(f"invalid payload: {exc}", file=sys.stderr)
+        sys.exit(3)
+
+    cdir = corral_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    lock_path = cdir / ".cli.lock"
+    bpath = board_file()
+
+    with open(lock_path, "a+") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            before_bytes = bpath.read_bytes() if bpath.exists() else None
+            current_sha = hashlib.sha256(before_bytes).hexdigest() if before_bytes is not None else "null"
+            if current_sha != args.expected_sha:
+                print("stale", file=sys.stderr)
+                sys.exit(2)
+
+            fd, tmp_name = tempfile.mkstemp(prefix=".board-", suffix=".tmp", dir=str(cdir))
+            try:
+                with os.fdopen(fd, "wb") as tmp_fp:
+                    tmp_fp.write(after_bytes)
+                    tmp_fp.flush()
+                    os.fsync(tmp_fp.fileno())
+                if before_bytes is not None:
+                    write_backup(before_bytes)
+                os.replace(tmp_name, bpath)
+            except BaseException:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+    print(hashlib.sha256(after_bytes).hexdigest())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="corral-board", description="Manage Herdr Corral Board tasks safely.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("list", help="List tasks (active repo + unscoped by default)")
+    sp.add_argument("--all", action="store_true", help="Include tasks from all repos")
+    sp.add_argument("--col", help="Filter by column id or name")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("next", help="Actionable open tasks for orchestrator review")
+    sp.add_argument("--all", action="store_true", help="Include tasks from all repos")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_next)
+
+    sp = sub.add_parser("show", help="Show full card details and notes")
+    sp.add_argument("id")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("add", help="Add a task card")
+    sp.add_argument("title")
+    sp.add_argument("--col", default="todo")
+    sp.add_argument("--notes", default="")
+    sp.add_argument("--item", action="append", help="Checklist item (- [ ] ...); repeatable")
+    sp.add_argument("--branch", help="Git branch name")
+    sp.add_argument("--repo", help="Explicit repo root path")
+    sp.add_argument("--unscoped", action="store_true", help="Do not attach a repo field")
+    sp.add_argument("--space", help="Optional Herdr space id")
+    sp.add_argument("--agent", help="Optional hc terminal address to link")
+    sp.set_defaults(func=cmd_add)
+
+    sp = sub.add_parser("move", help="Move a task to another column")
+    sp.add_argument("id")
+    sp.add_argument("col")
+    sp.add_argument("--note", help="Optional note line to append")
+    sp.set_defaults(func=cmd_move)
+
+    sp = sub.add_parser("note", help="Append (or replace) notes on a task")
+    sp.add_argument("id")
+    sp.add_argument("text")
+    sp.add_argument("--replace", action="store_true")
+    sp.set_defaults(func=cmd_note)
+
+    sp = sub.add_parser("check", help="Check (or --uncheck) a '- [ ]' checklist item by 1-based index or text")
+    sp.add_argument("id")
+    sp.add_argument("match")
+    sp.add_argument("--uncheck", action="store_true")
+    sp.set_defaults(func=cmd_check)
+
+    sp = sub.add_parser("link", help="Link an hc agent address to a task and set corral.task label")
+    sp.add_argument("id")
+    sp.add_argument("agent")
+    sp.add_argument("--branch", help="Optional branch to record on the task")
+    sp.set_defaults(func=cmd_link)
+
+    sp = sub.add_parser("unlink", help="Unlink an hc agent address from a task")
+    sp.add_argument("id")
+    sp.add_argument("agent")
+    sp.set_defaults(func=cmd_unlink)
+
+    sp = sub.add_parser("archive", help="Move a task into Corral archive")
+    sp.add_argument("id")
+    sp.set_defaults(func=cmd_archive)
+
+    sp = sub.add_parser("_cas-write", help=argparse.SUPPRESS)
+    sp.add_argument("expected_sha")
+    sp.add_argument("chunks", nargs="+")
+    sp.set_defaults(func=cmd_cas_write)
+
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
