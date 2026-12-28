@@ -45,7 +45,7 @@ source (table below), or copy the file from another machine over a secure channe
 Keep private hosts out of the public repo. Existing installations need all variables from
 `secrets.env.example` before rendering the expanded provider list. A missing model variable stops the render before it writes the profile. Check local changes before pulling a replacement `secrets.env`.
 
-The installer preserves an existing Advisor key file. Rotate it through `/advisor-settings`.
+For a separate Advisor key, `capture` reads `~/.pi/agent/typesafe_api_key` first, then the legacy inline value. It stores a distinct key in `ADVISOR_TYPESAFE_API_KEY` in the local secrets file. On a new machine, this optional key takes precedence over `TYPESAFE_API_KEY` for Advisor initialization. The installer preserves existing Advisor credentials. Rotate them through `/advisor-settings`.
 A custom Jev endpoint, if configured, is captured as `ADVISOR_JEV_URL`.
 
 ## Maintaining

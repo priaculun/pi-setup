@@ -91,7 +91,7 @@ last wrote). It reports `drift` instead; `--force` overwrites and keeps a `.bak-
 
 `capture` defaults to the provider names already in `models.json.tmpl`. Extra providers stay
 local. `PI_CAPTURE_PROVIDERS` overrides the complete list. Use `PI_CAPTURE_PROVIDERS='*'`
-only when every provider should be included. Check the diff on machines with fewer providers.
+only when every provider should be included. By default, `capture` keeps managed providers missing from this machine. Review `capture --prune --dry-run` before removing any.
 Missing model credentials or a local edit to a managed provider stop `render` and `apply` before the default model changes. With credentials available, `render`/`apply` merge providers by name, so a plain `apply` on such a machine updates the
 repo-managed providers and leaves the local-only ones untouched (`--force` also keeps them).
 To drop them, delete the provider from the live `models.json` by hand.

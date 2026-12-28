@@ -302,12 +302,13 @@ function writeExtras(P, vars) {
 			writeFile(f, `${key}\n`, 0o600);
 			log.ok("wrote .pi/agent/secrets/typesafe_api_key");
 		}
-		const advisorKey = path.join(P.agent, "typesafe_api_key");
-		const advisor = readJSON(path.join(P.agent, "advisor.json"), {});
-		if (!fs.existsSync(advisorKey) && !advisor.typesafe_api_key && advisor.advisorJevTransport === "typesafe") {
-			writeFile(advisorKey, `${key}\n`, 0o600);
-			log.ok("initialized Advisor Flow TypeSafe key");
-		}
+	}
+	const advisorKey = path.join(P.agent, "typesafe_api_key");
+	const advisor = readJSON(path.join(P.agent, "advisor.json"), {});
+	const advisorSecret = lookup(vars, "ADVISOR_TYPESAFE_API_KEY") || key;
+	if (advisorSecret && !fs.existsSync(advisorKey) && !advisor.typesafe_api_key && advisor.advisorJevTransport === "typesafe") {
+		writeFile(advisorKey, `${advisorSecret}\n`, 0o600);
+		log.ok("initialized Advisor Flow TypeSafe key");
 	}
 	// Windows has no shebang support: add a .cmd shim that runs pr-gate through Git Bash.
 	if (IS_WIN) {
@@ -692,6 +693,13 @@ function captureProviders() {
 	return new Set(Object.keys(template.providers ?? { ontoken: {} }));
 }
 
+function preserveProviders(text) {
+	const repo = readJSON(path.join(REPO, "home/pi-agent/models.json.tmpl"), {});
+	const live = JSON.parse(text);
+	live.providers = { ...repo.providers, ...live.providers };
+	return `${JSON.stringify(live, null, detectIndent(text))}\n`;
+}
+
 /** Structural redaction per known file. Returns new text + discovered secret values. */
 function redact(liveRel, text, dropped = []) {
 	const found = {};
@@ -773,6 +781,16 @@ function redact(liveRel, text, dropped = []) {
 }
 const detectIndent = (t) => (t.match(/^\{\n(\t| +)/)?.[1] ?? "  ");
 
+function captureTypeSafe(P, vars, env = process.env) {
+	const readKey = (file) => fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
+	const shared = env.TYPESAFE_API_KEY || readKey(path.join(P.agent, "secrets", "typesafe_api_key"));
+	const advisor = readKey(path.join(P.agent, "typesafe_api_key")) || readJSON(path.join(P.agent, "advisor.json"), {}).typesafe_api_key?.trim();
+	const found = {};
+	if (shared) found.TYPESAFE_API_KEY = shared;
+	if (advisor && (advisor !== (shared || vars.TYPESAFE_API_KEY) || vars.ADVISOR_TYPESAFE_API_KEY)) found.ADVISOR_TYPESAFE_API_KEY = advisor;
+	return found;
+}
+
 function capture() {
 	const P = paths();
 	const dry = flag("--dry-run");
@@ -789,10 +807,11 @@ function capture() {
 			if (IGNORE.some((r) => r.test(f))) continue;
 			const raw = fs.readFileSync(path.join(m.live, f), "utf8");
 			if (f === "billion-context.json" && !JSON.parse(raw).pi?.subagents?.agents?.reviewer?.model) continue;
-			const { text, found } = redact(f, raw, dropped);
+			let { text, found } = redact(f, raw, dropped);
 			Object.assign(newSecrets, found);
-			// Only files we redacted become templates (scripts like pr-gate use ${VAR} legitimately).
-			const isTmpl = Object.keys(found).length > 0;
+			if (f === "models.json" && !flag("--prune")) text = preserveProviders(text);
+			// Retained providers may contain placeholders even when no new key was captured.
+			const isTmpl = Object.keys(found).length > 0 || (f === "models.json" && templateVars(text).length > 0);
 			const target = path.join(REPO, m.repo, isTmpl ? `${f}.tmpl` : f);
 			const other = path.join(REPO, m.repo, isTmpl ? f : `${f}.tmpl`);
 			seen.add(target);
@@ -812,9 +831,7 @@ function capture() {
 		}
 	}
 
-	// typesafe key for ontoken-auto
-	const ts = process.env.TYPESAFE_API_KEY || (fs.existsSync(path.join(P.agent, "secrets", "typesafe_api_key")) ? fs.readFileSync(path.join(P.agent, "secrets", "typesafe_api_key"), "utf8").trim() : "");
-	if (ts) newSecrets.TYPESAFE_API_KEY = ts;
+	Object.assign(newSecrets, captureTypeSafe(P, vars));
 
 	// secrets.env (local only): add new names / changed values; report names only.
 	const merged = { ...vars };
@@ -1016,6 +1033,8 @@ function selftest() {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-setup-"));
 	process.env.PI_SETUP_HOME = tmp;
 	delete process.env.PI_SETUP_SECRETS;
+	delete process.env.ADVISOR_TYPESAFE_API_KEY;
+	delete process.env.TYPESAFE_API_KEY;
 	const P = paths();
 	// fake values for every placeholder
 	const names = new Set(plan(P).filter((i) => i.tmpl).flatMap((i) => templateVars(fs.readFileSync(i.src, "utf8"))));
@@ -1047,6 +1066,18 @@ function selftest() {
 	// idempotent: second render writes nothing
 	if (render().written !== 0) [fail] = [fail + 1, log.err("second render was not a no-op")];
 	if (fs.readFileSync(advisorKey, "utf8") !== "local-key") [fail] = [fail + 1, log.err("Advisor key overwritten")];
+	const separate = captureTypeSafe(P, {}, {});
+	fs.rmSync(advisorKey);
+	writeExtras(P, separate);
+	if (separate.TYPESAFE_API_KEY !== fake.TYPESAFE_API_KEY || fs.readFileSync(advisorKey, "utf8").trim() !== "local-key") [fail] = [fail + 1, log.err("separate Advisor key lost")];
+	fs.rmSync(advisorKey);
+	fs.rmSync(path.join(P.agent, "secrets", "typesafe_api_key"));
+	const advisorFile = path.join(P.agent, "advisor.json");
+	fs.writeFileSync(advisorFile, JSON.stringify({ ...advisor, typesafe_api_key: "inline-test" }));
+	const inline = captureTypeSafe(P, {}, {});
+	fs.writeFileSync(advisorFile, JSON.stringify(advisor));
+	writeExtras(P, inline);
+	if (inline.TYPESAFE_API_KEY || fs.readFileSync(advisorKey, "utf8").trim() !== "inline-test") [fail] = [fail + 1, log.err("inline Advisor key lost")];
 	const bili = '{"providers":{"private":{"apiKey":"private"}},"pi":{"subagents":{"agents":{"reviewer":{"model":"test"}}}}}';
 	if (redact("billion-context.json", bili).text.includes("private")) [fail] = [fail + 1, log.err("billion-context provider leaked")];
 	const reviewer = plan(P).find((it) => it.liveRel === "billion-context.json");
@@ -1081,6 +1112,8 @@ function selftest() {
 	const drop = [];
 	const one = redact("models.json", two, drop);
 	const parsed = JSON.parse(one.text);
+	const retained = JSON.parse(preserveProviders(one.text)).providers;
+	if (!retained[settings.defaultProvider] || retained.local || retained.ontoken.apiKey !== "${PI_KEY_ONTOKEN}") [fail] = [fail + 1, log.err("partial capture lost managed providers")];
 	if (Object.keys(parsed.providers).join() !== "ontoken" || drop.join() !== "local" || "PI_KEY_LOCAL" in one.found) [fail] = [fail + 1, log.err("provider allowlist failed")];
 	const mcp = redact("mcp.json", JSON.stringify({ mcpServers: { a: { url: "https://x.dev/mcp", headers: { Authorization: "Bearer hs-local-zzz" } } } }));
 	if (mcp.text.includes("hs-local") || !mcp.text.includes("Bearer ${MCP_A_TOKEN}")) [fail] = [fail + 1, log.err("mcp redaction failed")];
