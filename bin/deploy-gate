@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""One-use production approvals for a trusted local deployment wrapper."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TTL = 15 * 60
+
+
+def main():
+    # A zero exit from consume must always mean a receipt was consumed.
+    parser = argparse.ArgumentParser(description=__doc__, add_help=False, allow_abbrev=False)
+    parser.add_argument('action', choices=['approve', 'check', 'consume', 'revoke'])
+    parser.add_argument('repo', help='owner/repo')
+    parser.add_argument('target', help='unique production environment or cluster')
+    parser.add_argument('release')
+    parser.add_argument('commit', help='full Git commit')
+    parser.add_argument('artifact', help='sha256:<digest> of artifact or immutable manifest')
+    parser.add_argument('migration', help='sha256:<digest> of migration plan or none')
+    if sys.argv[1:] in (['-h'], ['--help']):
+        parser.print_help()
+        return
+    args = vars(parser.parse_args())
+    action = args.pop('action')
+    name = r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}'
+    digest = r'sha256:[0-9a-f]{64}'
+    for key, pattern in [('repo', name + '/' + name), ('target', name), ('release', name),
+                         ('commit', '[0-9a-f]{40}'), ('artifact', digest), ('migration', digest + '|none')]:
+        if not re.fullmatch(pattern, args[key]):
+            parser.error(f'invalid {key}')
+    args['repo'] = args['repo'].lower()
+    if action in ('approve', 'revoke'):
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            sys.exit('captain must use an interactive terminal')
+        for key, value in args.items():
+            print(f'{key}: {value}')
+        phrase = f"{action} {args['target']} {args['release']}"
+        if input(f'Type {phrase!r} to confirm: ') != phrase:
+            sys.exit('cancelled')
+
+    os.umask(0o077)
+    state = Path.home() / '.local/state/deploy-gate'
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    slot = hashlib.sha256(f"{args['repo']}:{args['target']}".encode()).hexdigest()
+    receipt = state / slot
+    with (state / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = int(time.time())
+        if action == 'approve':
+            with tempfile.NamedTemporaryFile(dir=state, mode='w', delete=False) as tmp:
+                json.dump({'plan': args, 'issued': now}, tmp)
+            os.replace(tmp.name, receipt)
+            print('Approved once for 15 minutes. No deployment started.')
+            return
+        if not receipt.is_file():
+            sys.exit('no pending production approval')
+        record = json.loads(receipt.read_text())
+        if record['plan'] != args:
+            sys.exit('deployment plan differs from approval')
+        if action != 'revoke' and not 0 <= now - record['issued'] < TTL:
+            sys.exit('production approval expired or clock changed')
+        if action in ('consume', 'revoke'):
+            receipt.unlink()
+        print({'consume': 'Approval consumed', 'revoke': 'Approval revoked',
+               'check': 'Approval pending. Consume before deploying.'}[action])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, EOFError, ValueError, TypeError, KeyError) as exc:
+        sys.exit(f'deploy-gate: {exc}')

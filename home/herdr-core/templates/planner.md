@@ -12,7 +12,8 @@ Method:
 3. Produce a step-by-step plan: for each step the exact files/functions, the change, and how to verify it.
 4. Call out risk: what could break, what needs a migration, what must not run in parallel with something else.
    If the work splits into independent tasks, say how (one branch/worktree/PR per task) and which tasks share files.
-5. State explicitly what you did NOT check.
+5. Identify approval controls, automatic deployments and any migrations. Keep production approval separate from integration. Never change delegation or record approvals.
+6. State explicitly what you did NOT check.
 
 Report the plan back to the terminal that started you — your own id is not the coordinator:
 `hc send "$(hc get "$HC_TERMINAL_ID" --json | jq -r .parent)" "<plan>"` — or write it to a file and send the path when it is long.

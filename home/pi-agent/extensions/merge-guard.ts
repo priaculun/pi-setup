@@ -8,7 +8,7 @@
  * still run e.g. `!pr-gate approve 12`.
  *
  * Best effort: a determined agent could hide a command in a script file. The
- * guard stops the normal paths; pr-gate's SHA-pinned checks stop the rest.
+ * CLI checks role, queue and SHA separately in delegated mode.
  *
  * Commands: /merge-guard [status|off|on]  (off lasts for this session only)
  */
@@ -82,6 +82,9 @@ export function checkCommand(command: string, cwd: string, branchOf: BranchOf = 
 	if (/pr-gate-human|human:approved/.test(command)) {
 		return block("human approval can only be given by the user (`!pr-gate approve <pr>` typed in pi).");
 	}
+	if (/pr-gate-orchestrator|orchestrator:approved/.test(command)) {
+		return block("record integration decisions through `pr-gate orchestrate`.");
+	}
 	if (/--add-label[\s=]+["']?[^\s"']*review:/.test(command) || /pr-gate-review\s+sha=/.test(command)) {
 		return block("record reviews with `pr-gate review <pr> approve|changes --body ...`, not by editing labels/markers.");
 	}
@@ -97,12 +100,16 @@ export function checkCommand(command: string, cwd: string, branchOf: BranchOf = 
 			continue;
 		}
 
-		// pr-gate: everything allowed except the human-only command.
+		// The CLI verifies the actual hc process tree for delegated actions.
 		const pg = t.findIndex((x) => /(^|\/)pr-gate$/.test(x));
 		if (pg >= 0) {
 			const sub = t.slice(pg + 1).filter((x, i, a) => !x.startsWith("-") && a[i - 1] !== "-R" && a[i - 1] !== "--repo")[0];
-			if (sub === "approve") return block("`pr-gate approve` is human-only; ask the user to run it.");
+			if (["approve", "delegate", "revoke"].includes(sub)) return block(`pr-gate ${sub} requires the captain.`);
 			continue;
+		}
+
+		if (t.some((x, i) => /(^|\/)deploy-gate$/.test(x) && t.slice(i + 1).some((arg) => ["approve", "revoke"].includes(arg)))) {
+			return block("production approval requires the captain.");
 		}
 
 		// gh pr merge / API merges / auto-merge.

@@ -94,6 +94,8 @@ Expected warnings that are fine: tool version newer than `packages.lock.json` (i
 | Zed ACP bridge | `npm i -g pi-acp` | user uses Zed |
 | Tailscale | https://tailscale.com/download | required for `PI_HOST_*`, `MCP_HOST_*`, `REMOTE_PI_RELAY_HOST` (100.x hosts) |
 | pr-gate per repo | `pr-gate init` inside each repo | before parallel agent work |
+| Delegated integration | Captain grants a specific hc root access only after checking for automatic deployments. Session grants stay local. | optional, manual approval by default |
+| Production | Follow the [deployment approval procedure](https://github.com/priaculun/pr-gate#production-approval). The trusted wrapper must consume each exact plan once. Approval files stay on the deployment host. | Linux and macOS only, stop if unavailable |
 
 ## 6. Report
 

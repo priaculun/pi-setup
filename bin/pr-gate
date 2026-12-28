@@ -7,13 +7,13 @@
 #
 # Merge requires: PR open + not draft + no conflicts, all CI checks green,
 # branch not behind base, a reviewer verdict bound to the current head SHA,
-# and — for high-risk PRs — a human approval bound to the same SHA.
+# and for high risk, a separate integration decision. Never authorizes deployment.
 #
 # Deps: bash 3.2+, gh, jq.  Exit codes: 0 ok, 1 not mergeable, 2 usage/error.
 # shellcheck disable=SC2016  # $vars inside single quotes are jq variables, not shell.
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="2.0.0"
 LOW_MAX_LINES=100    # <= this (and no other signal) → low
 HIGH_MIN_LINES=400   # > this → high
 
@@ -27,6 +27,8 @@ DOCS_RE='\.(md|mdx|txt|rst|adoc)$|^docs/|(^|/)(__tests__|tests?|specs?|testdata|
 
 REVIEW_MARK="pr-gate-review"
 HUMAN_MARK="pr-gate-human"
+ORCH_MARK="pr-gate-orchestrator"
+CONTROL_RE='(^|/)(\.github/(workflows|actions|risk-paths)|AGENTS\.md|pr-gate(-install)?|deploy-gate|merge-guard|parallel-pr|prod(uction)?|deploy(ment)?s?|infra|terraform|k8s|helm|dockerfile|(docker-)?compose|credentials?|secrets?|\.env)([./_-]|$)'
 
 die() { echo "pr-gate: $*" >&2; exit 2; }
 
@@ -44,7 +46,14 @@ Usage: pr-gate [-R owner/repo] <command> [args]
   review  <pr> approve|changes --body TEXT|--body-file F [--risk low|medium|high]
                                 [--sha SHA] Reviewer verdict, bound to the current
                                 head SHA; --sha refuses when the head moved
-  approve <pr>                  HUMAN ONLY: approve a high-risk PR at its head SHA
+  delegate <hc-id> --no-auto-deploy   HUMAN ONLY: attest main is isolated from production
+                                      and authorize this root hc session for this repo
+  revoke                        HUMAN ONLY: suspend delegated merges in this repo
+  next <pr> --sha SHA           Orchestrator selects the next PR for main
+  orchestrate <pr> --sha SHA --reason TEXT
+                                Orchestrator approves high-risk integration after review
+  approve <pr>                  HUMAN ONLY: approve high risk in manual mode or a control change
+  No command authorizes production deployment.
 EOF
 }
 
@@ -52,12 +61,12 @@ EOF
 
 REPO=""
 resolve_repo() {
-	[ -n "$REPO" ] && return
+	[ -n "$REPO" ] && return 0
 	REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) ||
 		die "not in a GitHub repo; pass -R owner/repo"
 }
 
-PR_FIELDS="number,title,url,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,labels,statusCheckRollup,files,changedFiles,comments"
+PR_FIELDS="number,title,url,state,isDraft,headRefOid,headRefName,baseRefName,baseRefOid,mergeable,labels,statusCheckRollup,files,changedFiles,comments,reviewDecision,latestReviews,isCrossRepository,autoMergeRequest"
 PRJ=""
 load_pr() {
 	PRJ=$(gh pr view "$1" -R "$REPO" --json "$PR_FIELDS") || die "cannot load PR $1"
@@ -70,6 +79,76 @@ load_pr() {
 pj() { jq -r "$@" <<<"$PRJ"; }
 
 has_label() { [ "$(pj --arg l "$1" '[.labels[].name] | index($l) != null')" = "true" ]; }
+
+# hc addresses are reusable. Bind the grant to the live process and its creation time.
+root_identity() {
+	hc get "$1" --json | jq -ce --arg id "$1" '
+		select(.address == $id and .state == "live" and has("parent") and .parent == null
+			and has("template") and .template == null and (.pid > 1) and (.created_ms > 0))
+		| {address, pid, created_ms}' || die "expected a live root hc terminal: $1"
+}
+
+delegate() {
+	local root dir
+	[ -t 0 ] || die "delegate from an interactive human terminal"
+	[[ "$1" =~ ^t[a-z0-9]+$ ]] && [ "$2" = --no-auto-deploy ] || die "delegate <hc-id> --no-auto-deploy"
+	root=$(root_identity "$1")
+	mkdir -p "$STORE"
+	dir=$(mktemp -d "$STORE/session.XXXXXXXX")
+	printf '%s\n' "$root" >"$dir/root"
+	printf '%s\n' "${dir##*/}" >"$dir/active"
+	mv "$dir/active" "$STORE/active"
+	echo "Delegated $REPO main to $1. Merge only. Production requires separate human approval."
+}
+
+SESSION=""
+load_session() {
+	local name
+	[ ! -d "$STORE" ] && return 0
+	[ -f "$STORE/active" ] || die "missing delegation state"
+	read -r name <"$STORE/active" || die "unreadable delegation"
+	[[ "$name" =~ ^session\.[a-zA-Z0-9]+$ ]] && [ -s "$STORE/$name/root" ] || die "delegation suspended or invalid, ask captain to delegate again"
+	SESSION="$STORE/$name"
+}
+
+require_role() {
+	local role="$1" id="${HC_TERMINAL_ID:-}" root actor pid current
+	[ -n "$SESSION" ] || die "no delegation for $REPO"
+	read -r root <"$SESSION/root" || die "missing root identity"
+	current=$(root_identity "$(jq -er .address <<<"$root")") || die "session expired"
+	[ "$root" = "$current" ] || die "session expired"
+	if [ "$role" = reviewer ]; then
+		actor=$(hc get "$id" --json | jq -ce --arg id "$id" --argjson root "$root" '
+			select(.address == $id and .state == "live" and .template == "reviewer" and .parent == $root.address and .pid != $root.pid)') || die "direct hc reviewer child required"
+	else
+		[ "$id" = "$(jq -r .address <<<"$root")" ] || die "delegated orchestrator required"
+		actor="$root"
+	fi
+	pid=$(jq -er '.pid | select(type == "number" and . > 1)' <<<"$actor")
+	current=$$
+	while [ "$current" -gt 1 ]; do
+		if [ "$current" = "$pid" ]; then return 0; fi
+		current=$(ps -o ppid= -p "$current" | tr -d '[:space:]') || die "cannot verify process tree"
+	done
+	die "caller is outside hc terminal $id"
+}
+
+# Only receipts from this delegation count. Labels alone cannot confirm a decision.
+receipt() {
+	local comment
+	comment=$(pj -c --arg m "<!-- $1 " '[.comments[] | select(.body | contains($m))] | last
+		| select(.viewerDidAuthor and .isMinimized == false and .includesCreatedEdit == false) | [.url, .body]') || return 1
+	[ -n "$comment" ] && [ -f "$SESSION/$2" ] && [ "$(<"$SESSION/$2")" = "$comment" ]
+}
+
+record_comment() {
+	local url
+	url=$(gh pr comment "$1" -R "$REPO" --body "$2") || die "comment failed"
+	if [ -n "$SESSION" ]; then
+		[[ "$url" =~ ^https://github.com/[^/]+/[^/]+/pull/[0-9]+#issuecomment-[0-9]+$ ]] || die "missing comment URL"
+		jq -cn --arg url "$url" --arg body "$2" '[$url, $body]' >"$SESSION/$3"
+	fi
+}
 
 # Latest marker comment of a kind → "sha verdict risk" (empty if none).
 marker() {
@@ -99,10 +178,21 @@ load_repo_patterns() {
 # Sets RISK and RISK_WHY from the changed file list (path classes + size).
 compute_risk() {
 	load_repo_patterns
-	local paths listed changed lines sensitive dep nondocs
+	local paths listed changed lines sensitive dep nondocs originals
 	paths=$(pj '.files[].path')
 	listed=$(pj '.files | length')
 	changed=$(pj .changedFiles)
+	# gh pr view omits the old path on renames. Require matching file inventories.
+	if originals=$(gh api "repos/$REPO/pulls/$(pj .number)/files?per_page=100" --paginate \
+		--jq '.[] | {filename, status, previous_filename}' | jq -ers --argjson expected "$(pj -c '[.files[].path]')" '
+		select((map(.filename) | sort) == ($expected | sort) and
+			all(.[]; if .status == "renamed" then (.previous_filename | type == "string" and length > 0)
+			else (.status | IN("added", "modified", "removed", "changed", "copied")) end))
+		| [.[].previous_filename // empty] | join("\n")'); then
+		if [ -n "$originals" ]; then paths="$paths"$'\n'"$originals"; fi
+	else
+		listed=-1
+	fi
 	# Size ignores lockfiles: they are huge but mechanical.
 	lines=$(pj '.files[] | "\(.additions + .deletions)\t\(.path)"' |
 		LRE="$LOCK_RE" awk -F'\t' 'tolower($2) !~ ENVIRON["LRE"] { s += $1 } END { print s + 0 }')
@@ -111,8 +201,12 @@ compute_risk() {
 	nondocs=$(grep -Eicv "$DOCS_RE" <<<"$paths" || true)
 	LINES=$lines
 
+	CONTROL=false
+	if grep -Eiq "$CONTROL_RE" <<<"$paths" || [ "$changed" -gt "$listed" ]; then CONTROL=true; fi
 	if [ "$changed" -gt "$listed" ]; then
-		RISK=high RISK_WHY="file list truncated ($changed files)"
+		RISK=high RISK_WHY="incomplete file or rename data ($changed files)"
+	elif [ "$CONTROL" = true ]; then
+		RISK=high RISK_WHY="control or deployment path"
 	elif [ -n "$sensitive" ]; then
 		RISK=high RISK_WHY="sensitive paths: $sensitive"
 	elif [ "$lines" -gt "$HIGH_MIN_LINES" ] && [ "$nondocs" -gt 0 ]; then
@@ -161,7 +255,8 @@ report() { # report ok|fail label detail
 run_checks() {
 	load_pr "$1"
 	SHA=$(pj .headRefOid)
-	local base state draft mg behind rv rv_sha rv_verdict hm hm_sha
+	local base state draft mg behind rv rv_sha rv_verdict decision kind label
+	local phase="${2:-merge}"
 	base=$(pj .baseRefName)
 	echo "PR #$(pj .number): $(pj .title)"
 	echo "   $(pj .url)  head ${SHA:0:7} → $base"
@@ -195,12 +290,31 @@ run_checks() {
 		report ok review "approved at ${SHA:0:7}"
 	fi
 
-	if [ "$RISK" = high ]; then
-		hm=$(marker "$HUMAN_MARK"); hm_sha=$(awk '{print $1}' <<<"$hm")
-		if [ "$hm_sha" = "$SHA" ] && has_label human:approved; then
-			report ok human "approved at ${SHA:0:7}"
+	if has_label review:changes || ! pj -e '.reviewDecision != "CHANGES_REQUESTED" and all(.latestReviews[]; .state != "CHANGES_REQUESTED")' >/dev/null; then
+		report fail review "outstanding changes or unknown review state"
+	fi
+	if [ -n "$SESSION" ]; then
+		if ! pj -e '.baseRefName == "main" and .isCrossRepository == false and has("autoMergeRequest") and .autoMergeRequest == null and (.baseRefOid | test("^[0-9a-f]{40}$"))' >/dev/null; then
+			report fail scope "delegation requires main, same repository and no auto-merge"
+		fi
+		receipt "$REVIEW_MARK" "review-$1" || report fail reviewer "fresh review by delegated hc reviewer required"
+		SLOT="$1 $SHA $(pj .baseRefOid) $(pj --arg m "<!-- $REVIEW_MARK " '[.comments[] | select(.body | contains($m))] | last | .url // empty')"
+		if [ "$phase" != next ] && { [ ! -f "$SESSION/next" ] || [ "$(<"$SESSION/next")" != "$SLOT" ]; }; then
+			report fail queue "select next PR and current base with 'pr-gate next $1 --sha $SHA'"
+		fi
+	fi
+	if [ "$RISK" = high ] && [ "$phase" = merge ]; then
+		kind=human label=human:approved decision="$HUMAN_MARK"
+		if [ -n "$SESSION" ] && [ "$CONTROL" = false ]; then
+			kind=orchestrator label=orchestrator:approved decision="$ORCH_MARK"
+		fi
+		if [ "$(marker "$decision")" = "$SHA approve high" ] && has_label "$label" &&
+			{ [ -z "$SESSION" ] || receipt "$decision" "decision-$1"; }; then
+			report ok "$kind" "approved at ${SHA:0:7} for merge only"
+		elif [ "$kind" = human ]; then
+			report fail human "high risk: human must run 'pr-gate approve $1'"
 		else
-			report fail human "high risk: human must run 'pr-gate approve $(pj .number)'"
+			report fail orchestrator "run 'pr-gate orchestrate $1 --sha $SHA --reason TEXT'"
 		fi
 	fi
 }
@@ -221,6 +335,9 @@ notify() { # best-effort desktop notification (a merge usually runs inside an ag
 ensure_labels() {
 	gh label create review:approved -R "$REPO" --color 2da44e --description "pr-gate: reviewer approved" --force >/dev/null
 	gh label create review:changes -R "$REPO" --color d1242f --description "pr-gate: reviewer requested changes" --force >/dev/null
+	if [ -n "$SESSION" ]; then
+		gh label create orchestrator:approved -R "$REPO" --color 0969da --description "pr-gate: integration only" --force >/dev/null
+	fi
 	gh label create human:approved -R "$REPO" --color 8250df --description "pr-gate: human approved (high risk)" --force >/dev/null
 }
 
@@ -233,13 +350,20 @@ cmd_check() {
 
 cmd_merge() {
 	local n="$1" head base others
-	cmd_check "$n" || exit 1
+	if [ -n "$SESSION" ]; then require_role orchestrator; fi
+	cmd_check "$n"
+	if [ -n "$SESSION" ]; then
+		[ "$(<"$STORE/active")" = "${SESSION##*/}" ] && [ "$(<"$SESSION/next")" = "$SLOT" ] || die "delegation or queue changed"
+	fi
 	head=$(pj .headRefName); base=$(pj .baseRefName)
 	# --match-head-commit: refuse if anything was pushed after the checks ran.
 	gh pr merge "$n" -R "$REPO" --squash --match-head-commit "$SHA"
 	# Delete the remote branch via API: the local branch may still be checked
 	# out in a worktree, which would make `gh pr merge --delete-branch` fail.
-	gh api -X DELETE "repos/$REPO/git/refs/heads/$head" >/dev/null 2>&1 || true
+	if [ "$(pj .isCrossRepository)" = false ]; then
+		gh api -X DELETE "repos/$REPO/git/refs/heads/$head" >/dev/null 2>&1 || true
+	fi
+	if [ -n "$SESSION" ]; then rm -f "$SESSION/next"; fi
 	echo "merged #$n (squash, risk=$RISK)"
 	[ "$RISK" != low ] && notify "PR #$n merged ($RISK)" "$(pj .title)"
 	others=$(gh pr list -R "$REPO" --base "$base" --json number,headRefName --jq '.[] | "#\(.number) \(.headRefName)"')
@@ -253,6 +377,10 @@ cmd_risk() { load_pr "$1"; compute_risk; echo "$RISK	$RISK_WHY"; }
 
 cmd_list() {
 	local nums n
+	if [ -n "$SESSION" ]; then
+		printf 'Delegated main to %s (integration only)\n' "$(jq -r .address "$SESSION/root")"
+		if [ -f "$SESSION/next" ]; then awk '{print "Selected #" $1 " at " $2}' "$SESSION/next"; fi
+	fi
 	nums=$(gh pr list -R "$REPO" --json number --jq '.[].number')
 	[ -z "$nums" ] && { echo "no open PRs"; return 0; }
 	printf '%-6s %-7s %-8s %-6s %-9s %s\n' PR RISK CI BEHIND REVIEW TITLE
@@ -282,7 +410,7 @@ cmd_review() {
 		*) die "unknown option $1" ;;
 		esac
 	done
-	[ -n "$body" ] || die "--body or --body-file is required (summarise findings)"
+	[[ "$body" =~ [^[:space:]] ]] || die "--body or --body-file is required (summarise findings)"
 	case "$risk" in "" | low | medium | high) ;; *) die "--risk must be low|medium|high" ;; esac
 	load_pr "$n"; SHA=$(pj .headRefOid)
 	if [ -n "$want" ]; then
@@ -290,9 +418,14 @@ cmd_review() {
 		[ "$SHA_LC" = "$want" ] || [ "${SHA_LC:0:${#want}}" = "$want" ] ||
 			die "head moved: you reviewed ${want:0:12}, current head is ${SHA:0:12} — re-read the delta and record again"
 	fi
+	if [ -n "$SESSION" ]; then
+		require_role reviewer
+		[ "${#want}" = 40 ] || die "delegated review requires the full --sha"
+		rm -f "$SESSION/decision-$n" "$SESSION/review-$n"
+	fi
 	[ -z "$risk" ] && risk=low   # "low" = no raise; computed risk still applies
 	ensure_labels
-	gh pr comment "$n" -R "$REPO" --body "$(printf '%s\n\n<!-- %s sha=%s verdict=%s risk=%s -->' "$body" "$REVIEW_MARK" "$SHA" "$verdict" "$risk")" >/dev/null
+	record_comment "$n" "$(printf '%s\n\n<!-- %s sha=%s verdict=%s risk=%s -->' "$body" "$REVIEW_MARK" "$SHA" "$verdict" "$risk")" "review-$n"
 	if [ "$verdict" = approve ]; then
 		gh pr edit "$n" -R "$REPO" --add-label review:approved >/dev/null
 		gh pr edit "$n" -R "$REPO" --remove-label review:changes >/dev/null 2>&1 || true
@@ -303,13 +436,37 @@ cmd_review() {
 	echo "review recorded: #$n $verdict at ${SHA:0:7} (risk raise: $risk)"
 }
 
-cmd_approve() {
-	local n="$1"
-	load_pr "$n"; SHA=$(pj .headRefOid)
+cmd_decide() {
+	local action="$1" n="$2" want="${3:-}" reason="${4:-}" mark label
+	if [ "$action" = approve ]; then
+		[ -z "$SESSION" ] || [ -t 0 ] || die "captain must approve in an interactive terminal"
+	else
+		require_role orchestrator
+		[[ "$want" =~ ^[0-9a-f]{40}$ ]] || die "full --sha required"
+	fi
+	run_checks "$n" "$action"
+	[ "$FAILS" = 0 ] || return 1
+	[ "$action" = approve ] || [ "$want" = "$SHA" ] || die "head moved"
+	if [ "$action" = next ]; then
+		rm -f "$SESSION/decision-$n"
+		printf '%s\n' "$SLOT" >"$SESSION/next"
+		echo "next: #$n at $SHA"
+		return 0
+	fi
+	[ "$RISK" = high ] || die "only high risk requires approval"
+	if [ "$action" = orchestrate ]; then
+		[ "$CONTROL" = false ] || die "control changes require human approval"
+		[[ "$reason" =~ [^[:space:]] ]] || die "nonempty --reason required"
+		mark=$ORCH_MARK label=orchestrator:approved
+		reason="Orchestrator $HC_TERMINAL_ID selected #$n for main at $(pj .baseRefOid). $reason"
+	else
+		[ -z "$SESSION" ] || [ "$CONTROL" = true ] || die "delegated PR requires orchestrator decision"
+		mark=$HUMAN_MARK label=human:approved reason="Human approval for high-risk merge."
+	fi
 	ensure_labels
-	gh pr comment "$n" -R "$REPO" --body "$(printf 'Human approval for high-risk merge.\n\n<!-- %s sha=%s verdict=approve risk=high -->' "$HUMAN_MARK" "$SHA")" >/dev/null
-	gh pr edit "$n" -R "$REPO" --add-label human:approved >/dev/null
-	echo "human approval recorded: #$n at ${SHA:0:7}"
+	record_comment "$n" "$(printf '%s\n\nIntegration only. Production deployment requires separate human approval.\n\n<!-- %s sha=%s verdict=approve risk=high -->' "$reason" "$mark" "$SHA")" "decision-$n"
+	gh pr edit "$n" -R "$REPO" --add-label "$label" >/dev/null
+	echo "$label recorded: #$n at ${SHA:0:7}"
 }
 
 # ---------- main ----------
@@ -328,6 +485,18 @@ done
 [ $# -ge 1 ] || { usage; exit 2; }
 cmd="$1"; shift
 resolve_repo
+[[ "$REPO" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ ]] && [[ "${REPO#*/}" != .* ]] || die "expected owner/repo"
+REPO=$(tr '[:upper:]' '[:lower:]' <<<"$REPO")
+umask 077
+STORE="$HOME/.local/state/pr-gate/delegations/$REPO"
+case "$cmd" in
+	delegate) [ $# = 2 ] || die "delegate <hc-id> --no-auto-deploy"; delegate "$@"; exit 0 ;;
+	revoke) [ -t 0 ] && [ $# = 0 ] || die "revoke from an interactive human terminal"
+		mkdir -p "$STORE"; echo suspended >"$STORE/active"; echo "delegation suspended"; exit 0 ;;
+	init|list) ;;
+	*) [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || die "numeric PR required" ;;
+esac
+load_session
 case "$cmd" in
 init) ensure_labels; echo "labels ready on $REPO" ;;
 risk) [ $# -ge 1 ] || die "usage: risk <pr>"; cmd_risk "$1" ;;
@@ -335,6 +504,8 @@ check) [ $# -ge 1 ] || die "usage: check <pr>"; cmd_check "$1" ;;
 merge) [ $# -ge 1 ] || die "usage: merge <pr>"; cmd_merge "$1" ;;
 list) cmd_list ;;
 review) [ $# -ge 2 ] || die "usage: review <pr> approve|changes --body TEXT"; cmd_review "$@" ;;
-approve) [ $# -ge 1 ] || die "usage: approve <pr>"; cmd_approve "$1" ;;
+approve) [ $# = 1 ] || die "usage: approve <pr>"; cmd_decide approve "$1" ;;
+next) [ $# = 3 ] && [ "$2" = --sha ] || die "usage: next <pr> --sha SHA"; cmd_decide next "$1" "$3" ;;
+orchestrate) [ $# = 5 ] && [ "$2" = --sha ] && [ "$4" = --reason ] || die "usage: orchestrate <pr> --sha SHA --reason TEXT"; cmd_decide orchestrate "$1" "$3" "$5" ;;
 *) usage; exit 2 ;;
 esac

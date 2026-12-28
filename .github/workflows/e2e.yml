@@ -29,6 +29,7 @@ jobs:
           node scripts/setup.mjs render | tee /tmp/render.log
           grep -q ' 0 written, .* 0 drift, 0 missing' /tmp/render.log
           pr-gate --help >/dev/null
+          deploy-gate --help >/dev/null
       - name: reset + apply again
         run: |
           export PATH="$HOME/.local/bin:$HOME/.pi/agent/bin:$PATH"

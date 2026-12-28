@@ -22,5 +22,8 @@
 - One task = one branch = one worktree = one PR. Never edit the main checkout or another agent's worktree.
 - Workers never merge, never push to main, and only force-push their own branch with `--force-with-lease`.
 - A worker task is ready for review/queue when its PR is open, has no conflicts, and CI is green (do not auto-rebase mid-queue; the coordinator directs head-of-line rebases onto `origin/<base>` before merge).
-- Merge only via `pr-gate merge <pr>`, one PR at a time; high-risk PRs need the user's `pr-gate approve`. Never approve for the user.
+- Start from the latest `origin/main`. Fetch, fast-forward clean main and verify equality before branching and after each merge. Preserve local work.
+- Merge only via `pr-gate merge <pr>`, one PR at a time after green CI and independent review. High risk requires the captain's `pr-gate approve` by default. Control and deployment changes always require the captain.
+- Only with an active captain grant for this repo and hc root, launch `reviewer` as a direct child. After review, select each PR with `pr-gate next <pr> --sha <full-head-sha>`. Only that root may use `pr-gate orchestrate` for eligible high risk. Respect stricter project rules. Stop on revocation or stale state.
+- Never grant, revoke or approve on the captain's behalf. Production requires separate captain approval for the exact release, target, artifacts and migrations. Stop before any merge that could deploy automatically.
 - Full procedure (coordinator, worker, reviewer roles): load the `parallel-pr` skill.
