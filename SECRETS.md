@@ -33,13 +33,20 @@ source (table below), or copy the file from another machine over a secure channe
 | Name | Used in | Where to get it |
 |---|---|---|
 | `PI_KEY_ONTOKEN` | models.json → provider `ontoken` | ontoken.id dashboard → API keys |
+| `PI_KEY_MAGPIE`, `PI_HOST_MAGPIE` | default Pi model and hc worker | private router credentials and host |
+| `PI_KEY_ALFAROUTER`, `PI_HOST_ALFAROUTER` | alfarouter | private router credentials and host |
+| `PI_KEY_A6API`, `PI_KEY_BACK_LIM`, `PI_KEY_CFROUTER`, `PI_KEY_GATEAI`, `PI_KEY_GRIDHUB_UJI`, `PI_KEY_OCTALABS`, `PI_KEY_QOD` | remaining model providers | respective providers (QOD also needs its local service) |
 | `MCP_ONTOKEN_MEDIA_TOKEN` | mcp.json → `ontoken-media` | ontoken.id dashboard (MCP token, not the API key) |
 | `MCP_HOST_HINDSIGHT_OMP` | mcp.json → `hindsight-omp` URL | Tailscale IP of the Hindsight server |
 | `MCP_HINDSIGHT_OMP_TOKEN` | mcp.json → `hindsight-omp` | Hindsight server config (`hs-local-…` token) |
 | `REMOTE_PI_RELAY_HOST` | `~/.pi/remote/config.json` | Tailscale IP of the remote-pi relay |
-| `TYPESAFE_API_KEY` | `~/.pi/agent/secrets/typesafe_api_key` (ontoken-auto JEV) | typesafe / JEV account |
+| `TYPESAFE_API_KEY` | `~/.pi/agent/secrets/typesafe_api_key` (ontoken-auto) and initial `~/.pi/agent/typesafe_api_key` (Advisor Flow) | typesafe / JEV account |
 
-Hosts are secrets-adjacent (private Tailscale IPs), so they are kept out of the public repo too.
+Keep private hosts out of the public repo. Existing installations need all variables from
+`secrets.env.example` before rendering the expanded provider list. A missing model variable stops the render before it writes the profile. Check local changes before pulling a replacement `secrets.env`.
+
+The installer preserves an existing Advisor key file. Rotate it through `/advisor-settings`.
+A custom Jev endpoint, if configured, is captured as `ADVISOR_JEV_URL`.
 
 ## Maintaining
 

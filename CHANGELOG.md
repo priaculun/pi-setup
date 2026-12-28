@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-28 (capture)
+
+- Restore Advisor Flow, the Billion Context reviewer, Corral Board, the theme, shared skills, and the device's hc and pr-gate setup.
+- Use the ten-provider catalog and Magpie default. Update private credentials before applying.
+- Install captured npm versions and Git commits during setup. Keep the original package declarations for future Pi updates.
+
+- updated npm:@ff-labs/pi-fff: 0.11.0 -> 0.12.1
+- updated npm:@tintinweb/pi-subagents: 0.26.3 -> 0.27.0
+- updated git:github.com/miqdadbadjuber/anti-slop: 3.2.32@7f6a03d -> 4.1.5@0989b09
+- updated npm:@plannotator/pi-extension: 0.29.3 -> 0.29.52
+- updated npm:pi-advisor-flow: 0.17.0 -> 0.19.0
+- updated npm:billion-context: 0.1.216 -> 0.1.219
+- added npm:@dietrichgebert/ponytail (5.4.0)
+- added npm:modern-web-guidance (1.0.5)
+- removed npm:pi-web-access
+- tool pi: 1.6.0 -> 1.11.0
+- tool hc: 0.1.22 -> 0.1.23
+- tool gh: 2.103.2 -> 2.106.0
+
 ## 2026-11-24 (herdr → hc)
 
 - replaced herdr (the multiplexer) with **hc / herdr-core** everywhere: `bootstrap.sh`, `bootstrap.ps1`,

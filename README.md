@@ -29,11 +29,16 @@ renders the config, installs every Pi package and runs `doctor`.
 |---|---|---|
 | Global agent rules | `home/pi-agent/AGENTS.md` | `~/.pi/agent/AGENTS.md` |
 | Settings + package list | `home/pi-agent/settings.json` | `~/.pi/agent/settings.json` (merged; local-only keys kept) |
-| Provider & models (ontoken) | `home/pi-agent/models.json.tmpl` | `~/.pi/agent/models.json` |
+| 10 providers and model catalogs (default `magpie/workbuddy-ai/minimax-m4`) | `home/pi-agent/models.json.tmpl` | `~/.pi/agent/models.json` |
 | MCP servers (ontoken-media, hindsight, BrowserOS, Svelte, Doop) | `home/pi-agent/mcp.json.tmpl` | `~/.pi/agent/mcp.json` |
 | Subagent overrides | `home/pi-agent/agents/` | `~/.pi/agent/agents/` |
-| Skills (hindsight-memory, parallel-pr) | `home/pi-agent/skills/` | `~/.pi/agent/skills/` |
-| merge-guard extension | `home/pi-agent/extensions/merge-guard.ts` | `~/.pi/agent/extensions/` |
+| Pi skills | `home/pi-agent/skills/` | `~/.pi/agent/skills/` |
+| Shared skills (design-taste-frontend, finesse-ui, impeccable) | Pinned Git commits in `scripts/setup.mjs` | `~/.agents/skills/` (missing directories only) |
+| Merge guard and Corral Board extensions | `home/pi-agent/extensions/` | `~/.pi/agent/extensions/` |
+| Theme snapshot | `home/pi-agent/themes/` | `~/.pi/agent/themes/` |
+| Advisor Flow | `home/pi-agent/advisor.json` | `~/.pi/agent/advisor.json` |
+| Billion Context reviewer model | `home/billion-context/billion-context.json` | `~/.config/billion-context/billion-context.json` (merged) |
+| Corral Board CLI | `bin/corral-board` | `~/.local/bin/corral-board` (Python 3 with `fcntl`, Unix only) |
 | npm peer-fix hook | `home/pi-agent/npm/` | `~/.pi/agent/npm/` |
 | Extension configs | `home/pi-agent/{ontoken-auto,web-search,better-custom.state}.json` | `~/.pi/agent/` |
 | remote-pi relay | `home/pi-remote/config.json.tmpl` | `~/.pi/remote/config.json` |
@@ -41,8 +46,9 @@ renders the config, installs every Pi package and runs `doctor`.
 | pr-gate (merge gate) | `bin/pr-gate` | `~/.local/bin/pr-gate` (+ `pr-gate.cmd` on Windows) |
 | Version pins | `packages.lock.json` | — (checked by `doctor`) |
 
-Packages (installed by `pi update --extensions` from `settings.json`):
-pi-quiet-tools, pi-codebase-memory-mcp, remote-pi, pi-web-access, pi-ayu-themes, pi-schedule-prompt,
+`apply` uses npm and Pi to install the direct package versions and Git commits from `packages.lock.json`. It leaves `settings.json` unpinned so you can update later. Verify the following packages with `doctor`.
+pi-quiet-tools, pi-codebase-memory-mcp, remote-pi, pi-ayu-themes, pi-schedule-prompt,
+`@dietrichgebert/ponytail`, `modern-web-guidance`,
 @tintinweb/pi-tasks, @tintinweb/pi-subagents, @ff-labs/pi-fff, `anti-slop`, `@sveltejs/pi`,
 `@plannotator/pi-extension`, `pi-advisor-flow`, `billion-context`, and the git packages
 [ontoken-auto](https://github.com/priaculun/ontoken-auto),
@@ -55,9 +61,15 @@ Tools: Node ≥ 22.19, git, gh, jq, Pi, [hc / herdr-core](https://herdr.dev/core
 `hc wait` / `hc send` / `hc read`. `bootstrap` also links `pi` into `~/.local/bin`, because hc starts
 programs with the core's own PATH (no `~/.bun/bin`) — without that link `hc run … pi` fails with `spawn_failed`.
 
-**Not managed here on purpose:** sessions, auth/OAuth stores (`auth.json`, `mcp-auth.json`), caches,
-`trust.json` (machine paths), remote-pi pairing (`peers.json`), and files other tools install
-themselves (remote-pi's agent-network skill) — `apply` runs those installers instead.
+Advisor Flow starts automatically with `ontoken/gpt-6.3-astra` at high effort, fallback
+`ontoken/claude-opus-5.5`, and the TypeSafe Jev filter. Review `/advisor-settings` before
+using sensitive projects. This profile enables full Git context, tracked and untracked file
+handoff, secret redaction and local outcome logging. Redaction can miss secrets.
+
+Sessions, auth/OAuth stores, caches, `trust.json`, board data, outcome logs and salt, and
+remote pairing stay local. Omarchy and Herdr manage their own integrations. The
+`codebase-memory-mcp` installer generates `cbmem.ts` with the local binary path. If missing,
+run `codebase-memory-mcp install --clients=pi` before applying this profile.
 
 ## Commands
 
@@ -77,10 +89,10 @@ All logic is one cross-platform Node script, `scripts/setup.mjs`:
 Safety: `render` never overwrites a file you changed locally (it compares against the hash it
 last wrote). It reports `drift` instead; `--force` overwrites and keeps a `.bak-<timestamp>` copy.
 
-`capture` copies only the providers listed in `PI_CAPTURE_PROVIDERS` (default `ontoken`) into
-`models.json.tmpl`; every other provider stays local and is reported as `providers kept local`.
-Use `PI_CAPTURE_PROVIDERS="ontoken,alfarouter"` to widen it, or `*` to capture all of them.
-`render`/`apply` merge providers by name, so a plain `apply` on such a machine updates the
+`capture` defaults to the provider names already in `models.json.tmpl`. Extra providers stay
+local. `PI_CAPTURE_PROVIDERS` overrides the complete list. Use `PI_CAPTURE_PROVIDERS='*'`
+only when every provider should be included. Check the diff on machines with fewer providers.
+Missing model credentials or a local edit to a managed provider stop `render` and `apply` before the default model changes. With credentials available, `render`/`apply` merge providers by name, so a plain `apply` on such a machine updates the
 repo-managed providers and leaves the local-only ones untouched (`--force` also keeps them).
 To drop them, delete the provider from the live `models.json` by hand.
 
