@@ -19,6 +19,8 @@ Production always requires separate human approval for the exact release and tar
 
 For production, only the captain can run `deploy-gate approve` or `deploy-gate revoke` in a human terminal. Bind approval to owner/repo, target, release, full commit, SHA-256 artifact digest and migration plan digest (or `none`). The trusted deployment wrapper must derive these from the actual immutable inputs and require a successful `deploy-gate consume` immediately before acting. A `check` alone grants nothing. Stop if the wrapper is missing or the approval fails. Never retry production with a consumed approval.
 
+When the installed gate supports `prepare`, run `deploy-gate prepare` with the six verified values on the wrapper host and account. Send the captain the returned `deploy-gate approve CODE` command with the target and release. Ask them to verify all six fields before typing `y` and Enter. A new request for the same repo and target replaces the previous request. Codes expire after one hour. Only the wrapper consumes the full plan. Keep the full command for older installations.
+
 ### Concurrent work and continuity
 
 - **One active coordinator per repository** across all worktrees and sessions (extra discussion/planning
