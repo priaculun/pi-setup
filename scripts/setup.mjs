@@ -60,7 +60,7 @@ function mappings(P = paths()) {
 		// hc = herdr-core: its config and its role templates (worker/reviewer/planner).
 		{ repo: "home/herdr-core", live: P.herdrCore, files: ["config.toml"], dirs: ["templates"] },
 		{ repo: "home/billion-context", live: path.join(P.home, ".config", "billion-context"), files: ["billion-context.json"], dirs: [] },
-		{ repo: "bin", live: P.bin, files: ["pr-gate", "corral-board"], dirs: [], exec: true },
+		{ repo: "bin", live: P.bin, files: ["pr-gate", "corral-board", "deploy-gate"], dirs: [], exec: true },
 	];
 }
 
@@ -170,7 +170,7 @@ function plan(P = paths()) {
 	const items = [];
 	for (const m of mappings(P)) {
 		for (const f of walk(path.join(REPO, m.repo))) {
-			if (IS_WIN && m.exec && f === "corral-board") continue; // requires Python fcntl
+			if (IS_WIN && m.exec && (f === "corral-board" || f === "deploy-gate")) continue; // requires Python fcntl
 			const tmpl = f.endsWith(".tmpl");
 			const liveRel = tmpl ? f.slice(0, -5) : f;
 			items.push({
@@ -1043,6 +1043,8 @@ function selftest() {
 	let fail = 0;
 	const r1 = render({ force: false, dry: false });
 	if (r1.missing.size || r1.drift.length) [fail] = [fail + 1, log.err("first render incomplete")];
+	const deployGate = path.join(P.bin, "deploy-gate");
+	if (IS_WIN ? fs.existsSync(deployGate) : !(fs.statSync(deployGate).mode & 0o100)) [fail] = [fail + 1, log.err("unexpected deploy-gate installation")];
 	for (const it of plan(P)) {
 		const t = fs.readFileSync(it.dst, "utf8");
 		if (PLACEHOLDER.test(t)) [fail] = [fail + 1, log.err(`placeholder left in ${it.liveRel}`)];

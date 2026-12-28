@@ -1,5 +1,9 @@
 # Changelog
 
+## pr-gate v2.0.0
+
+- Sync the gate tools, global Pi rules and hc role templates. Delegation remains opt-in. Linux and macOS also receive the separate production approval CLI. No approvals or delegation state are copied.
+
 ## 2026-12-28 (capture)
 
 - Restore Advisor Flow, the Billion Context reviewer, Corral Board, the theme, shared skills, and the device's hc and pr-gate setup.

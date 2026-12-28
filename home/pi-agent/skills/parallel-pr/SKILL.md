@@ -15,6 +15,10 @@ Never sleep or poll — `hc wait` is the only way to wait.
 
 ## Coordinator
 
+Production always requires separate human approval for the exact release and target. Stop before merge if it could deploy to production without human approval. Only the captain can grant or revoke delegation after auditing the repo. Respect stricter global or project instructions. Never issue a grant or human approval for the captain.
+
+For production, only the captain can run `deploy-gate approve` or `deploy-gate revoke` in a human terminal. Bind approval to owner/repo, target, release, full commit, SHA-256 artifact digest and migration plan digest (or `none`). The trusted deployment wrapper must derive these from the actual immutable inputs and require a successful `deploy-gate consume` immediately before acting. A `check` alone grants nothing. Stop if the wrapper is missing or the approval fails. Never retry production with a consumed approval.
+
 ### Concurrent work and continuity
 
 - **One active coordinator per repository** across all worktrees and sessions (extra discussion/planning
@@ -48,6 +52,9 @@ Never sleep or poll — `hc wait` is the only way to wait.
 3. **Spawn a worker.** One worktree per task, created by you (not by the agent), off `origin/<base>` (default `main`):
    ```bash
    git fetch origin
+   # In the clean main checkout, preserve local work and verify the starting commit.
+   git merge --ff-only origin/main
+   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
    git worktree add ../<repo>-t12 -b t12-<slug> origin/<base>
    hc run --bg --name t12 --cwd ../<repo>-t12 worker "<task spec: goal, files in scope, out of scope, acceptance criteria>. Report with hc send $HC_TERMINAL_ID"
    corral-board move <card-id> doing && corral-board link <card-id> t12 --branch t12-<slug>
@@ -89,12 +96,10 @@ Never sleep or poll — `hc wait` is the only way to wait.
    - **Head-of-line rebase:** after a merge, tell **only the next PR in queue** (not every open PR) to
      `git fetch && git rebase origin/<base> && git push --force-with-lease`, wait for CI, and re-review
      (review is bound to the head SHA). This avoids $O(N^2)$ rebases and self-hosted runner CI stampedes.
-   - **low / medium**: coordinator merges after CI is green and the review approves.
-   - **high**: keep FIFO order, but ask for human approval **only once the PR is at the front of the queue**
-     (`behind = 0`, CI green, final review approved at head SHA) so `pr-gate approve` is not invalidated by
-     later rebases. Move the card to `others` (`corral-board move <card-id> others --note "Waiting: pr-gate approve N"`)
-     and tell the user: "PR #N is high risk (<reason>). Approve with `pr-gate approve N`."
-     Never approve on the user's behalf.
+   - In delegated mode, start the `reviewer` template as a direct child of the authorized hc root. Use the same machine and GitHub account. After review, choose the next dependency-ready PR with `pr-gate next N --sha <full-head-sha>` for every tier. A new selection clears its prior decision. Re-select after a new review or base change.
+   - **low / medium** require green CI and independent review. For **high** in delegated mode, the authorized coordinator records `pr-gate orchestrate N --sha <full-head-sha> --reason "why this is ready now"` before merge. A reviewer or worker may never do this.
+   - For high risk without delegation, control or deployment changes, incomplete file lists or stricter user rules, wait for the captain at the front of the queue. Move the card to `others` and request `pr-gate approve N` in a human terminal. If a stricter policy conflicts with delegation, stop and escalate.
+   - After merge, fetch and fast-forward clean local main, verify equality with `origin/main`, and track any release awaiting human approval separately.
 7. **Cleanup** after verifying the PR is `MERGED` and worktree `HEAD` matches the merged PR head SHA
    (`gh pr view <pr> --json state,headRefOid`) — and also run terminal cleanup immediately if a task/PR is
    closed, abandoned, or superseded:
@@ -136,7 +141,7 @@ Never sleep or poll — `hc wait` is the only way to wait.
     report the failure + logs.
 - Conflicts / coordinator rebase request → `git fetch && git rebase origin/<base>`, resolve, re-test,
   `git push --force-with-lease`.
-- Never: merge, push to `<base>`, plain `--force`, edit `review:*`/`human:*` labels, run `pr-gate approve`.
+- Never merge, push to `<base>`, use plain `--force`, edit gate labels, review your own PR, select the next PR, delegate, revoke or approve integration.
 
 ## Reviewer
 
@@ -165,7 +170,7 @@ Never sleep or poll — `hc wait` is the only way to wait.
 |---|---|---|
 | low | docs/tests only, or ≤100 changed lines with no sensitive/dependency paths | coordinator |
 | medium | dependency files, or 101–400 lines | coordinator (user notified) |
-| high | sensitive paths (auth, session, payment, billing, crypto, migrations, SQL, CI workflows, Docker, infra, `.env`), >400 lines, or raised by reviewer | user approves, then `pr-gate merge` |
+| high | sensitive paths (auth, session, payment, billing, crypto, migrations, SQL, CI workflows, Docker, infra, `.env`), >400 lines, or raised by reviewer | delegated coordinator or captain as required above, then `pr-gate merge` |
 
 CI is enforced independently across all tiers: `pr-gate` requires at least one `SUCCESS` check with no
 failed or pending checks (`none` and all-`SKIPPED`/`NEUTRAL` block merge).

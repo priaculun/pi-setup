@@ -44,6 +44,7 @@ renders the config, installs every Pi package and runs `doctor`.
 | remote-pi relay | `home/pi-remote/config.json.tmpl` | `~/.pi/remote/config.json` |
 | hc (herdr-core) config + role templates | `home/herdr-core/` | `~/.config/herdr-core/` · Windows `%APPDATA%\herdr-core\` |
 | pr-gate (merge gate) | `bin/pr-gate` | `~/.local/bin/pr-gate` (+ `pr-gate.cmd` on Windows) |
+| deploy-gate (production approval) | `bin/deploy-gate` | `~/.local/bin/deploy-gate` (Python 3.9+, Linux and macOS) |
 | Version pins | `packages.lock.json` | — (checked by `doctor`) |
 
 `apply` uses npm and Pi to install the direct package versions and Git commits from `packages.lock.json`. It leaves `settings.json` unpinned so you can update later. Verify the following packages with `doctor`.
