@@ -286,7 +286,7 @@ cmd_review() {
 	case "$risk" in "" | low | medium | high) ;; *) die "--risk must be low|medium|high" ;; esac
 	load_pr "$n"; SHA=$(pj .headRefOid)
 	if [ -n "$want" ]; then
-		want=$(tr 'A-Z' 'a-z' <<<"$want"); SHA_LC=$(tr 'A-Z' 'a-z' <<<"$SHA")
+		want=$(tr 'ABCDEF' 'abcdef' <<<"$want"); SHA_LC=$(tr 'ABCDEF' 'abcdef' <<<"$SHA")
 		[ "$SHA_LC" = "$want" ] || [ "${SHA_LC:0:${#want}}" = "$want" ] ||
 			die "head moved: you reviewed ${want:0:12}, current head is ${SHA:0:12} — re-read the delta and record again"
 	fi
