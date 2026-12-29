@@ -1,6 +1,6 @@
 {
-  "advisor": "ontoken/gpt-6.3-astra",
-  "advisorFallbackModel": "ontoken/claude-opus-5.5",
+  "advisor": "ontoken/claude-opus-5.6",
+  "advisorFallbackModel": "ontoken/gpt-6.3-astra",
   "advisorEffort": "high",
   "advisorToolsEnabled": true,
   "alwaysOn": true,
