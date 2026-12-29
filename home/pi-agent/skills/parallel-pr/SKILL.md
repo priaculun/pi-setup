@@ -26,7 +26,7 @@ When the installed gate supports `prepare`, run `deploy-gate prepare` with the s
 - **One active coordinator per repository** across all worktrees and sessions (extra discussion/planning
   tabs stay read-only). Hand off ownership explicitly when switching sessions.
 - **Shared task record (Corral Board + PR Flow):** use **Corral Board** (`corral-board` CLI, `corral-board` skill) as the persistent task/todo record across sessions and **PR Flow** (Herdr right panel) for live PR CI/review/deploy visibility. Map delivery status directly to Corral columns:
-  `todo` (Backlog/user todos) → `doing` (In Progress, linked to worker `hc` terminal) → `build` (PR CI running or post-merge Actions deploy) → `review` (Green CI, in review/merge queue) → `others` (Waiting on user `pr-gate approve`/blocker) → `done` (Merged + deployed/verified + `hc` closed).
+  `todo` (Backlog/user todos) → `doing` (In Progress, linked to worker `hc` terminal) → `build` (PR CI running or post-merge Actions deploy) → `review` (Green CI, in review/merge queue) → `others` (Waiting on user `pr-gate approve`/blocker) → `done` (Merged + deployed/verified + `hc` closed + cleanup verified).
   Keep `- [ ]` / `- [x]` subtasks in card `notes` (`corral-board check`), update the card **at every real transition** (never just on creation), and record new ideas immediately as separate `todo` cards instead of expanding an active PR.
 - **Reconcile on startup, handoff, and before finishing:** run `corral-board next` alongside `pr-gate list` and `gh pr list --state merged`. Always inspect `[unscoped]` user-created cards in `todo` and `STALE:no-live-agent` cards in `doing`, plus local/remote branches without PRs (match against PR history because squash merges fool `git branch --no-merged`), dirty worktrees, merged PRs still pending deployment in PR Flow, and stale child terminals (`hc ls --all`; close only finished/unused terminals you own or confirmed during handoff).
 - **Pre-spawn check & WIP:** check active task scopes, shared contracts/migrations, and runtime resources
@@ -36,7 +36,7 @@ When the installed gate supports `prepare`, run `deploy-gate prepare` with the s
   active PR and queue unrelated additions as follow-up tasks.
 - **Verify merged dependencies:** before dispatching work that depends on predecessor code, verify the
   predecessor PR is `MERGED` on `origin/<base>` (a Corral `review` or `build` column does not mean merged).
-- **Single dispatcher & no gate bypass:** coordinator owns worktree creation (`git worktree add`), `hc` dispatch, and `pr-gate merge`. Link every spawned worker card with `corral-board link <id> <t>` (sets `corral.task=<id>` so it shows live inside Corral); do not use Corral's UI worktree/launch actions or PR Flow's merge button to bypass `pr-gate`. Link GitHub issues in PR bodies with `Refs #<n>` (or `Closes #<n>` only when merge completes the issue) so PR Flow surfaces them automatically.
+- **Single dispatcher & no gate bypass:** coordinator owns worktree allocation and cleanup, `hc` dispatch, and `pr-gate merge`. Link every spawned worker card with `corral-board link <id> <t>` (sets `corral.task=<id>` so it shows live inside Corral); do not use Corral's UI worktree/launch actions or PR Flow's merge button to bypass `pr-gate`. Link GitHub issues in PR bodies with `Refs #<n>` (or `Closes #<n>` only when merge completes the issue) so PR Flow surfaces them automatically.
 - **Close unused `hc` agents:** keep an `hc` child on standby **only** while another round is expected
   (e.g. a worker with an open PR awaiting review/rebase, or a reviewer awaiting an imminent fix round).
   Close one-shot `planner` and finished `reviewer` terminals as soon as their output/verdict is recorded,
@@ -51,29 +51,25 @@ When the installed gate supports `prepare`, run `deploy-gate prepare` with the s
    The `planner` template does this step read-only when the shape is unclear:
    `hc run --bg --name plan --cwd <repo> planner "<goal>"`
 2. **IDs.** Task `T12` → branch `t12-<slug>` → hc terminal `t12` → PR title `T12: …`.
-3. **Spawn a worker.** One worktree per task, created by you (not by the agent), off `origin/<base>` (default `main`):
+3. **Allocate before dispatch.** From the primary checkout, reconcile `git worktree list --porcelain`, `hc ls --all`, Corral and `treehouse --root "$HOME" status --json` on startup, handoff and completion. Match by repo, full card ID, branch, path and lease ID. Report unmatched entries with `du -sh -- "$wt"`. Leave existing tasks where they are. Never adopt or sweep unknown worktrees.
+
+   Use [Treehouse](https://github.com/kunchenguid/treehouse) leases (tested with v2.3.0) and jq. Check user hooks, repo config and file seeding first. Use a clean Git slot with no inherited data. Stop on any error or mismatch. Set `card` to the full repo-scoped Corral ID and `branch` to the new task branch. Example for main:
    ```bash
+   set -eu
    git fetch origin
-   # In the clean main checkout, preserve local work and verify the starting commit.
    git merge --ff-only origin/main
-   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
-   git worktree add ../<repo>-t12 -b t12-<slug> origin/<base>
-   hc run --bg --name t12 --cwd ../<repo>-t12 worker "<task spec: goal, files in scope, out of scope, acceptance criteria>. Report with hc send $HC_TERMINAL_ID"
-   corral-board move <card-id> doing && corral-board link <card-id> t12 --branch t12-<slug>
+   base=$(git rev-parse origin/main)
+   test "$(git rev-parse HEAD)" = "$base"
+   slot=$(treehouse --root "$HOME" get --lease --lease-holder "$card" --no-fetch --json)
+   wt=$(jq -er .path <<<"$slot")
+   lease=$(jq -er .lease_id <<<"$slot")
+   corral-board note "$card" "path=$wt lease=$lease owner=$HC_TERMINAL_ID branch=$branch base=$base"
+   git -C "$wt" switch --no-track -c "$branch" "$base"
+   hc run --bg --name t12 --cwd "$wt" worker "<goal, scope, tests>. Report with hc send $HC_TERMINAL_ID"
    ```
-   The `$HC_TERMINAL_ID` in that string is expanded by **your** shell into your own address, so the
-   worker gets a literal terminal to report to. Do not rely on a template to do this: a template body
-   is a static file and would expand to the worker's own id. Check `first_message.sent` on launch;
-   if `false`, `hc read t12` first before resending.
-   `worker` is a template in `~/.config/herdr-core/templates/` (`hc templates` lists them with
-   their command). Without a template, start the agent explicitly and wait for readiness first:
-   ```bash
-   hc run --bg --name t12 --cwd ../<repo>-t12 pi --model <model>
-   hc wait t12
-   hc send t12 "<task spec>. Follow the parallel-pr skill as worker."
-   ```
-   Short tasks that do not need multi-turn CI or rebase babysitting may use a subagent with
-   `isolation: "worktree"` instead (still subject to PR, CI, and `pr-gate`).
+   Confirm the actual hc address and `first_message.sent` via `hc get`. Read the screen before resending. Run `(cd "$wt" && corral-board link "$card" "$addr" --branch "$branch")` and check `corral-board show "$card"`. Record the PR and full head SHA when ready. Use the same allocation for solo implementation. No automatic subagent worktrees or alternative checkout paths.
+
+   Only on hosts without compatible Treehouse or jq, record why and use `wt="$HOME/.local/share/pi-worktrees/$card"` with `git worktree add --no-track -b "$branch" "$wt" "$base"` and the same tracking. Never retry a failed allocation in a second location. On setup failure reclaim only a verified unused, clean slot at its original commit with the matching lease. Preserve uncertain state in `others`.
 4. **Monitor** with `hc ls` / `hc get t12`. Never poll in a loop: use `hc wait --children any`
    (start reviewing as soon as one worker finishes) or `hc wait --children all`. Run **one `hc wait`
    per tool call** (never in a shell loop — `<hc from="t12 worker">…</hc>` arrives only after your
@@ -103,23 +99,17 @@ When the installed gate supports `prepare`, run `deploy-gate prepare` with the s
    - For an explicitly listed pilot change, verify the full diff and isolation independently. Use `orchestrate` only if `pr-gate check N` reports a passing pilot review, the current queue and base match, and no stricter policy applies. Explain the evidence in `--reason`. Grants made with `--also` still have separate lists, queues and revocation per repo.
    - For high risk without delegation, control or deployment changes outside that exception, incomplete file lists or stricter user rules, wait for the captain at the front of the queue. Move the card to `others` and request `pr-gate approve N` in a human terminal. If a stricter policy conflicts with delegation, stop and escalate.
    - After merge, fetch and fast-forward clean local main, verify equality with `origin/main`, and track any release awaiting human approval separately.
-7. **Cleanup** after verifying the PR is `MERGED` and worktree `HEAD` matches the merged PR head SHA
-   (`gh pr view <pr> --json state,headRefOid`) — and also run terminal cleanup immediately if a task/PR is
-   closed, abandoned, or superseded:
-   - `hc kill t12; hc rm t12` (and close any finished reviewer/planner terminals still left running).
-   - Update Corral Board: `corral-board unlink <card-id> t12` and move to `build` (if post-merge Actions
-     deploy is still running in PR Flow) or `done` (`corral-board move <card-id> done --note "Merged PR #N"`),
-     then run `corral-board next` before picking the next task or finishing.
-   - Check `git -C ../<repo>-t12 status --short` and inspect ignored files (`git -C ../<repo>-t12 status --short --ignored=matching`)
-     for local work/artifacts — if unexpected edits or files remain, keep the worktree and report to the
-     user (clean only known copied `.env*` files if safe).
-   - Remove normally first: `git worktree remove ../<repo>-t12` (do not default to `--force`).
-   - Delete local branch only after confirming identity + SHA match (squash-merge makes `-d` refuse):
-     `git branch -D t12-<slug>`.
+7. **Clean up before closing the card.** Work from the primary checkout. Stop only task-owned processes, close the children you started (`hc kill <addr>`, `hc rm <addr>`) and unlink them from the card. For closed, abandoned or superseded tasks, record the exact SHA and keep the local branch. In place of merge verification, require explicit task cancellation, a matching remote branch tip verified with `git ls-remote` and no pending handoff. Otherwise preserve the checkout. All file, process and ownership checks still apply. If any check fails, keep the worktree, move the card to `others` with path, size and reason and resolve before closing.
+   - Verify `gh pr view <pr> --json state,headRefName,headRefOid,baseRefName,mergeCommit` in the correct repo. Require MERGED into the expected base, the exact recorded branch and head SHA at the linked path and the merge commit reachable from the freshly fetched base. Check for locks, active sessions, processes, nested repos and ongoing Git operations.
+   - Inspect `git -C "$wt" status --porcelain --untracked-files=all --ignored=matching` and the contents of ignored directories. Require clean tracked files and no untracked work. Only known disposable outputs of this task may remain. Preserve unknown files, credentials, databases and user data. Remove only confirmed disposable copies and task-owned temporary resources outside the checkout.
+   - For Treehouse, verify `treehouse --root "$HOME" status --json` shows the exact path, card holder, original lease ID and no processes. Preview `treehouse --root "$HOME" destroy "$wt" --include-leased`. If only the landing check fails after the checks above (squash, non-default base or verified cancellation), keep the original branch intact. Verify the remote default branch separately, then run `git -C "$wt" switch --detach --no-overwrite-ignore origin/HEAD` after confirming `origin/HEAD` points to that fetched default tip. Recheck files and preview again. Require exactly one eligible target. Recheck lease identity immediately before repeating the exact destroy command with `--yes`. Serialize cleanup with allocation. Never use bulk cleanup, force, `--include-unlanded` or `--include-in-use`. A plain `return` can stop processes and retain caches.
+   - For native Git worktrees use `git worktree remove "$wt"` after the same checks. Confirm the path, Git registration and lease are gone. For merged PRs only, verify the local branch still points at the merged PR head before deleting with `git branch -d -- "$branch"` (only for a verified squash, use `-D` if needed). Confirm removal.
+   - Record cleanup evidence on the card. Keep `build` while post-merge verification runs. Move to `done` only after cleanup and release checks in scope, then recheck `corral-board next` and `pr-gate list`.
 
 ## Worker
 
 - Work only inside your worktree, on your branch. Never touch the main checkout or another worktree.
+- Track temporary files, services, databases and build outputs. Clean up your own scratch resources and report any leftovers to the coordinator. Never release or remove the worktree yourself.
 - Setup: copy untracked env files from the main checkout if needed (`.env*`), install deps,
   use a unique dev-server port (e.g. 3000 + task number) and isolated local DB/schema if running migrations.
 - Small focused commits. Run tests/lint/typecheck locally **before** pushing (avoid noisy WIP pushes

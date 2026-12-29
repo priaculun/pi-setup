@@ -24,6 +24,9 @@ jobs:
       - run: node --check scripts/setup.mjs
       - run: node scripts/setup.mjs scan
       - run: node scripts/setup.mjs selftest
+      - name: Worktree lifecycle
+        if: runner.os == 'Linux'
+        run: bash scripts/test-worktrees.sh
       - name: shellcheck
         if: runner.os == 'Linux'
         run: shellcheck bootstrap.sh bin/pr-gate

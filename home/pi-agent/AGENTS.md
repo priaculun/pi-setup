@@ -19,7 +19,8 @@
 - Update card status and `- [ ]` checklists **immediately** on real transitions (`corral-board move|check|note|link`) — never leave cards stuck after adding them. Load the `corral-board` skill for column mapping and commands.
 
 ## Parallel work (worktree → PR)
-- One task = one branch = one worktree = one PR. Never edit the main checkout or another agent's worktree.
+- One task = one branch = one worktree = one PR. The coordinator follows `parallel-pr` to lease a Treehouse slot under `~/.treehouse` and record the path, lease ID, branch and owner on the Corral card. No ad hoc worktree locations. Never edit the main checkout or another agent's worktree.
+- Before `done`, verify the merge and remove the exact task worktree, local branch, temporary files and owned processes. Preserve uncertain work and record the blocker in `others`. Never sweep other tasks.
 - Workers never merge, never push to main, and only force-push their own branch with `--force-with-lease`.
 - A worker task is ready for review/queue when its PR is open, has no conflicts, and CI is green (do not auto-rebase mid-queue; the coordinator directs head-of-line rebases onto `origin/<base>` before merge).
 - Start from the latest `origin/main`. Fetch, fast-forward clean main and verify equality before branching and after each merge. Preserve local work.
