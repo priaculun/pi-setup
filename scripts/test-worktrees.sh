@@ -11,7 +11,7 @@ git clone -q upstream repo
 cd repo
 
 blocked() {
-  if result=$("$board" move "$1" done 2>&1); then
+  if result=$("$board" "$@" 2>&1); then
     echo "Unexpectedly closed $1" >&2
     exit 1
   fi
@@ -21,12 +21,14 @@ blocked() {
 card=$("$board" add test --branch task)
 wt="$scratch/task with spaces"
 git worktree add -q --no-track -b task "$wt" origin/main
-blocked "$card"
+blocked move "$card" done
+blocked archive "$card"
+blocked add bypass --col done --branch task
 other=$("$board" add unrelated)
 "$board" move "$other" done
 linked=$(cd "$wt" && "$board" add linked)
 git -C "$wt" switch -q --detach
-blocked "$linked"
+blocked move "$linked" done
 "$board" next | grep 'Linked worktrees: 1'
 git worktree remove "$wt"
 "$board" move "$linked" done
@@ -36,7 +38,7 @@ if command -v treehouse >/dev/null; then
   card=$("$board" add lease --branch pending)
   wt=$(treehouse --root "$HOME" get --no-fetch --lease --lease-holder "$card")
   [[ $wt == "$HOME"/.treehouse/* ]]
-  blocked "$card"
+  blocked move "$card" done
   slot_card=$(cd "$wt" && "$board" add reused --branch old)
   treehouse --root "$HOME" destroy "$wt" --include-leased --yes
   [[ ! -e $wt ]]
@@ -44,5 +46,14 @@ if command -v treehouse >/dev/null; then
   next=$(treehouse --root "$HOME" get --no-fetch --lease --lease-holder another-task)
   [[ $next == "$wt" ]]
   "$board" move "$slot_card" done
+  git -C "$next" switch -qc topic
+  git -C "$next" -c user.name=test -c user.email=test@example.org commit -qm change --allow-empty
+  git -C ../upstream fetch -q ../repo topic:integration
+  git fetch -q origin
+  git -C "$next" merge-base --is-ancestor HEAD origin/integration
+  git -C "$next" switch -q --detach --no-overwrite-ignore origin/HEAD
   treehouse --root "$HOME" destroy "$next" --include-leased --yes
+  git show-ref --verify --quiet refs/heads/topic
+else
+  echo 'Treehouse unavailable, skipping lease tests'
 fi

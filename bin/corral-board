@@ -482,7 +482,10 @@ def cmd_add(args: argparse.Namespace) -> None:
     if args.unscoped:
         repo, worktree, branch = None, None, None
     elif args.repo:
-        repo = os.path.realpath(args.repo)
+        requested = os.path.realpath(args.repo)
+        if requested != repo:
+            worktree, branch = None, None
+        repo = requested
     chosen_branch = args.branch or branch
 
     notes_parts = []
@@ -520,6 +523,8 @@ def cmd_add(args: argparse.Namespace) -> None:
                 "space": args.space or None,
                 "started": ts,
             })
+        if col == "done":
+            require_cleanup(task)
         board["tasks"].insert(0, task)
         return tid
 
@@ -646,7 +651,7 @@ def cmd_link(args: argparse.Namespace) -> None:
             t["branch"] = args.branch
         elif not t.get("branch") and branch:
             t["branch"] = branch
-        if worktree and worktree != t.get("repo"):
+        if worktree and active_repo == t.get("repo") and worktree != active_repo:
             t["worktree"] = worktree
         t["updated"] = now_ms()
         return t["id"]
@@ -674,6 +679,7 @@ def cmd_archive(args: argparse.Namespace) -> None:
     def _archive(board: dict[str, Any]) -> str:
         t = find_task(board, args.id)
         warn_if_other_repo(t, active_repo)
+        require_cleanup(t)
         board["tasks"] = [x for x in board["tasks"] if x.get("id") != t["id"]]
         archived = dict(t)
         archived["archived"] = now_ms()

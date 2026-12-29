@@ -50,7 +50,7 @@ corral-board archive <id>                               # Move finished card to 
 
 ## Notes
 
-- **Worktrees:** Run `corral-board link <id> <hc-addr> --branch <branch>` from the task worktree to capture its absolute path. Record the Treehouse lease ID and owner in notes. `next` shows the current repo’s linked worktree count. `move <id> done` checks for a remaining task branch checkout, recorded worktree or active card lease. Follow `parallel-pr` for cleanup. If blocked, use `others` with the path and reason. Never bypass the check via the UI or archive.
+- **Worktrees:** Run `corral-board link <id> <hc-addr> --branch <branch>` from the task worktree to capture its absolute path. Record the Treehouse lease ID and owner in notes. `next` shows the current repo’s linked worktree count. `move <id> done`, `add --col done` and `archive` check for a remaining task branch checkout, recorded worktree or active card lease. Follow `parallel-pr` for cleanup. If blocked, use `others` with the path and reason. Never bypass the check via the UI.
 - **Repo scoping:** `list` and `next` automatically scope to the current git repo (including worktrees) **plus** `[unscoped]` cards created manually in Corral UI, so user todos are never hidden. Use `--all` for cross-repo checks.
 - **No bypass:** never use Corral's UI `Launch / New worktree` or PR Flow's merge button to bypass `parallel-pr` / `pr-gate merge`.
 - **PR Flow pairing:** Corral tracks *intent, user todos, and checklists* (before/during/after PRs); **PR Flow** (right panel in Herdr) tracks live *PR CI, reviews, linked issues, and post-merge Actions*. Use `Refs #<issue>` (or `Closes #<issue>` only when merging completes the issue) in PR descriptions so PR Flow links issues automatically.
