@@ -35,10 +35,12 @@ git worktree remove "$wt"
 "$board" move "$card" done
 
 if command -v treehouse >/dev/null; then
-  card=$("$board" add lease --branch pending)
+  # Allocation can precede the first link from the worker checkout.
+  card=$(cd "$scratch" && "$board" add lease --repo "$scratch/repo")
   wt=$(treehouse --root "$HOME" get --no-fetch --lease --lease-holder "$card")
   [[ $wt == "$HOME"/.treehouse/* ]]
   blocked move "$card" done
+  blocked archive "$card"
   slot_card=$(cd "$wt" && "$board" add reused --branch old)
   treehouse --root "$HOME" destroy "$wt" --include-leased --yes
   [[ ! -e $wt ]]

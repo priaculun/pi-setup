@@ -383,7 +383,7 @@ def linked_worktrees(repo: str) -> dict[str, str]:
 
 def require_cleanup(task: dict[str, Any]) -> None:
     repo, recorded = task.get("repo"), task.get("worktree")
-    if not repo or not (recorded or task.get("branch")):
+    if not repo:
         return
     try:
         trees = linked_worktrees(repo)
