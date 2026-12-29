@@ -113,7 +113,8 @@ The machine you work on is the source of truth; the repo follows it.
 | Other machine, replace old setup | `node scripts/setup.mjs reset` → `./bootstrap.sh` |
 
 `capture` always runs `scan` and exits non-zero if anything secret-like remains. CI runs `scan`,
-`selftest`, `shellcheck`, `node --check` and gitleaks on every push.
+`selftest`, `shellcheck`, `node --check` and gitleaks on every push. The macOS job runs on
+pull requests and on pushes to `main` or tags.
 
 ## Layout
 
