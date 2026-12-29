@@ -62,8 +62,8 @@ Tools: Node ≥ 22.19, git, gh, jq, Pi, [hc / herdr-core](https://herdr.dev/core
 `hc wait` / `hc send` / `hc read`. `bootstrap` also links `pi` into `~/.local/bin`, because hc starts
 programs with the core's own PATH (no `~/.bun/bin`) — without that link `hc run … pi` fails with `spawn_failed`.
 
-Advisor Flow starts automatically with `ontoken/gpt-6.3-astra` at high effort, fallback
-`ontoken/claude-opus-5.5`, and the TypeSafe Jev filter. Review `/advisor-settings` before
+Advisor Flow starts automatically with `ontoken/claude-opus-5.6` at high effort, fallback
+`ontoken/gpt-6.3-astra`, and the TypeSafe Jev filter. Review `/advisor-settings` before
 using sensitive projects. This profile enables full Git context, tracked and untracked file
 handoff, secret redaction and local outcome logging. Redaction can miss secrets.
 
