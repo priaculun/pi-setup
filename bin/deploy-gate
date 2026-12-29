@@ -6,66 +6,148 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 TTL = 15 * 60
+REQUEST_TTL = 60 * 60
+NAME = r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}'
+DIGEST = r'sha256:[0-9a-f]{64}'
+FIELDS = {'repo': NAME + '/' + NAME, 'target': NAME, 'release': NAME,
+          'commit': '[0-9a-f]{40}', 'artifact': DIGEST, 'migration': DIGEST + '|none'}
+
+
+def validate(plan):
+    if not isinstance(plan, dict) or plan.keys() != FIELDS.keys():
+        sys.exit('invalid deployment plan')
+    for key, pattern in FIELDS.items():
+        if not re.fullmatch(pattern, plan[key]):
+            sys.exit(f'invalid {key}')
+    plan['repo'] = plan['repo'].lower()
+    return plan
+
+
+def slot(plan):
+    return hashlib.sha256(f"{plan['repo']}:{plan['target']}".encode()).hexdigest()
+
+
+@contextmanager
+def locked(state):
+    with (state / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield int(time.time())
+
+
+def save(path, record):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as tmp:
+        json.dump(record, tmp)
+    os.replace(tmp.name, path)
+
+
+def records(state):
+    for path in state.iterdir():
+        if re.fullmatch(r'[0-9a-f]{64}(?:\.pending)?', path.name):
+            yield path, json.loads(path.read_text())
+
+
+def request_for(state, code, action, now):
+    matches = [(path, record) for path, record in records(state) if record.get('code') == code]
+    if len(matches) != 1:
+        sys.exit('unknown or ambiguous code')
+    path, record = matches[0]
+    suffix = '.pending' if action == 'approve' else ''
+    if path.name != slot(validate(record['plan'])) + suffix:
+        sys.exit('code does not match this action')
+    if type(record['issued']) is not int:
+        sys.exit('invalid timestamp')
+    if action == 'approve' and not 0 <= now - record['issued'] < REQUEST_TTL:
+        sys.exit('request expired or clock changed')
+    return record
 
 
 def main():
     # A zero exit from consume must always mean a receipt was consumed.
-    parser = argparse.ArgumentParser(description=__doc__, add_help=False, allow_abbrev=False)
-    parser.add_argument('action', choices=['approve', 'check', 'consume', 'revoke'])
-    parser.add_argument('repo', help='owner/repo')
-    parser.add_argument('target', help='unique production environment or cluster')
-    parser.add_argument('release')
-    parser.add_argument('commit', help='full Git commit')
-    parser.add_argument('artifact', help='sha256:<digest> of artifact or immutable manifest')
-    parser.add_argument('migration', help='sha256:<digest> of migration plan or none')
+    parser = argparse.ArgumentParser(description=__doc__, add_help=False, allow_abbrev=False,
+                                     epilog='Mobile: deploy-gate approve CODE or deploy-gate revoke CODE')
+    parser.add_argument('action', choices=['prepare', 'approve', 'check', 'consume', 'revoke'])
+    for key in FIELDS:
+        parser.add_argument(key)
     if sys.argv[1:] in (['-h'], ['--help']):
         parser.print_help()
         return
-    args = vars(parser.parse_args())
-    action = args.pop('action')
-    name = r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}'
-    digest = r'sha256:[0-9a-f]{64}'
-    for key, pattern in [('repo', name + '/' + name), ('target', name), ('release', name),
-                         ('commit', '[0-9a-f]{40}'), ('artifact', digest), ('migration', digest + '|none')]:
-        if not re.fullmatch(pattern, args[key]):
-            parser.error(f'invalid {key}')
-    args['repo'] = args['repo'].lower()
-    if action in ('approve', 'revoke'):
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
-            sys.exit('captain must use an interactive terminal')
-        for key, value in args.items():
-            print(f'{key}: {value}')
-        phrase = f"{action} {args['target']} {args['release']}"
-        if input(f'Type {phrase!r} to confirm: ') != phrase:
-            sys.exit('cancelled')
+    code = None
+    if len(sys.argv) == 3 and sys.argv[1] in ('approve', 'revoke') and re.fullmatch('[0-9]{6}', sys.argv[2]):
+        action, code = sys.argv[1:]
+    else:
+        plan = vars(parser.parse_args())
+        action = plan.pop('action')
+        validate(plan)
 
     os.umask(0o077)
     state = Path.home() / '.local/state/deploy-gate'
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    slot = hashlib.sha256(f"{args['repo']}:{args['target']}".encode()).hexdigest()
-    receipt = state / slot
-    with (state / 'lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        now = int(time.time())
+    if action in ('approve', 'revoke'):
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            sys.exit('captain must use an interactive terminal')
+        with locked(state) as now:
+            if code:
+                request = request_for(state, code, action, now)
+                plan = request['plan']
+            receipt = state / slot(plan)
+            previous = receipt.read_bytes() if receipt.exists() else None
+        for key in ('repo', 'target', 'release', 'migration', 'commit', 'artifact'):
+            print(f'{key}: {plan[key]}')
+        if action == 'approve' and previous is not None:
+            print('This replaces the previous approval for this target.')
+        if code:
+            if input(f'{action.capitalize()} {code}? [y/N] ') not in ('y', 'Y'):
+                sys.exit('cancelled')
+        else:
+            phrase = f"{action} {plan['target']} {plan['release']}"
+            if input(f'Type {phrase!r} to confirm: ') != phrase:
+                sys.exit('cancelled')
+
+    receipt = state / slot(plan)
+    pending = receipt.with_suffix('.pending')
+    with locked(state) as now:
+        if action == 'prepare':
+            used = {record.get('code') for _, record in records(state)}
+            for _ in range(100):
+                code = f'{secrets.randbelow(1000000):06d}'
+                if code not in used:
+                    break
+            else:
+                sys.exit('cannot allocate a unique code')
+            save(pending, {'plan': plan, 'issued': now, 'code': code})
+            print(f'deploy-gate approve {code}')
+            return
+        if code and request_for(state, code, action, now) != request:
+            sys.exit('request changed during confirmation')
+        if action in ('approve', 'revoke') and previous != (receipt.read_bytes() if receipt.exists() else None):
+            sys.exit('approval changed during confirmation')
         if action == 'approve':
-            with tempfile.NamedTemporaryFile(dir=state, mode='w', delete=False) as tmp:
-                json.dump({'plan': args, 'issued': now}, tmp)
-            os.replace(tmp.name, receipt)
+            pending.unlink(missing_ok=True)
+            record = {'plan': plan, 'issued': now}
+            if code:
+                record['code'] = code
+            save(receipt, record)
             print('Approved once for 15 minutes. No deployment started.')
+            if code:
+                print(f'To revoke before use: deploy-gate revoke {code}')
             return
         if not receipt.is_file():
             sys.exit('no pending production approval')
         record = json.loads(receipt.read_text())
-        if record['plan'] != args:
+        if record['plan'] != plan:
             sys.exit('deployment plan differs from approval')
         if action != 'revoke' and not 0 <= now - record['issued'] < TTL:
             sys.exit('production approval expired or clock changed')
+        if action == 'revoke':
+            pending.unlink(missing_ok=True)
         if action in ('consume', 'revoke'):
             receipt.unlink()
         print({'consume': 'Approval consumed', 'revoke': 'Approval revoked',
@@ -75,5 +157,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, EOFError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError) as exc:
         sys.exit(f'deploy-gate: {exc}')
