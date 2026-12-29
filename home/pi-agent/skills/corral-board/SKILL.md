@@ -17,7 +17,7 @@ Always use the `corral-board` CLI (never hand-edit `board.json`) — it handles 
    - PR open, waiting on CI or post-merge deploy workflow (watched in **PR Flow**) → `corral-board move <id> build`
    - Green CI, in code review → `corral-board move <id> review`
    - Blocked or needs user (`pr-gate approve`, decision, infra) → `corral-board move <id> others --note "Waiting: ..."`
-   - Merged + deployed/verified + `hc` child closed → `corral-board move <id> done --note "Merged PR #N"`
+   - Merged + deployed/verified + `hc` child closed + worktree and temporary files removed → `corral-board move <id> done --note "Merged PR #N"`
 3. **Before picking next task or declaring done:** run `corral-board next` again so no user todo or open checklist item is left behind.
 
 ## Column mapping
@@ -30,7 +30,7 @@ Always use the `corral-board` CLI (never hand-edit `board.json`) — it handles 
 | `review` | Review | Green CI, under reviewer / merge-queue check |
 | `others` | Waiting | Blocked or waiting on human (`pr-gate approve`, product decision) |
 | `parked` | Parked | Deferred / paused intentionally |
-| `done` | Done | Fully finished (merged + verified + child terminals cleaned up) |
+| `done` | Done | Fully finished (merged + verified + child terminals and worktree cleaned up) |
 
 ## Commands
 
@@ -50,6 +50,7 @@ corral-board archive <id>                               # Move finished card to 
 
 ## Notes
 
+- **Worktrees:** Run `corral-board link <id> <hc-addr> --branch <branch>` from the task worktree to capture its absolute path. Record the Treehouse lease ID and owner in notes. `next` shows the current repo’s linked worktree count. `move <id> done` checks for a remaining task branch checkout, recorded worktree or active card lease. Follow `parallel-pr` for cleanup. If blocked, use `others` with the path and reason. Never bypass the check via the UI or archive.
 - **Repo scoping:** `list` and `next` automatically scope to the current git repo (including worktrees) **plus** `[unscoped]` cards created manually in Corral UI, so user todos are never hidden. Use `--all` for cross-repo checks.
 - **No bypass:** never use Corral's UI `Launch / New worktree` or PR Flow's merge button to bypass `parallel-pr` / `pr-gate merge`.
 - **PR Flow pairing:** Corral tracks *intent, user todos, and checklists* (before/during/after PRs); **PR Flow** (right panel in Herdr) tracks live *PR CI, reviews, linked issues, and post-merge Actions*. Use `Refs #<issue>` (or `Closes #<issue>` only when merging completes the issue) in PR descriptions so PR Flow links issues automatically.
