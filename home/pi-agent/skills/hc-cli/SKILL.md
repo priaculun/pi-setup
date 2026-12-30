@@ -61,9 +61,14 @@ or allocate a second slot to clear a prompt.
 2. Recheck the `parallel-pr` allocation against Git and `treehouse --root "$HOME" status --json`
    from the primary checkout. Match the card, lease ID, path, branch and expected commit (PR head
    for review). Slot paths can be reused. Pi can execute extensions and install packages.
-   Check for protected resource changes against the trusted base, including local files (Bash):
+   Set `wt` to the verified absolute lease path and `base` to the trusted commit for this launch
+   in the same shell. For review use the merge base of the PR head and freshly fetched target
+   branch, recalculated after any rebase. Treat any Git error as a failed check.
 
    ```bash
+   set -eu
+   : "${wt:?missing leased path}" "${base:?missing trusted base}"
+   test "$(git -C "$wt" rev-parse --show-toplevel)" = "$wt"
    resources=(.pi/{settings.json,mcp.json,extensions,skills,prompts,themes,SYSTEM.md,APPEND_SYSTEM.md} .agents/skills)
    git -C "$wt" diff --name-only "$base" HEAD -- "${resources[@]}"
    git -C "$wt" status --porcelain --untracked-files=all --ignored -- "${resources[@]}"
