@@ -60,10 +60,18 @@ or allocate a second slot to clear a prompt.
    `Trust project folder?`, and the exact leased path in both `cwd` and the dialog.
 2. Recheck the `parallel-pr` allocation against Git and `treehouse --root "$HOME" status --json`
    from the primary checkout. Match the card, lease ID, path, branch and expected commit (PR head
-   for review). Pi can execute project extensions and install packages. Verify `.pi` resources
-   and `.agents/skills` against the trusted base, including ancestor skills, untracked, ignored
-   and linked files. Slot paths can be reused. If any check fails, a trust decision was denied,
-   or resources changed without user approval, leave the child in place and ask the user.
+   for review). Slot paths can be reused. Pi can execute extensions and install packages.
+   Check for protected resource changes against the trusted base, including local files (Bash):
+
+   ```bash
+   resources=(.pi/{settings.json,mcp.json,extensions,skills,prompts,themes,SYSTEM.md,APPEND_SYSTEM.md} .agents/skills)
+   git -C "$wt" diff --name-only "$base" HEAD -- "${resources[@]}"
+   git -C "$wt" status --porcelain --untracked-files=all --ignored -- "${resources[@]}"
+   ```
+
+   Inspect any output, symlinks and ancestor `.agents/skills` separately. Expected `.pi/tasks`
+   and `.pi/quiet-tools` alone do not trigger Pi trust. If any check fails, a trust decision was
+   denied, or resources changed without user approval, leave the child in place and ask the user.
 3. Choose **Trust (this session only)**. On Pi 1.11.0, when the arrow starts on `Trust` and
    `Trust parent folder` is between those two choices, run `hc keys "$addr" down down`.
    Read the screen again and recheck `hc get`. Only if the same prompt and path still show

@@ -75,7 +75,7 @@ When the installed gate supports `prepare`, run `deploy-gate prepare` with the s
    per tool call** (never in a shell loop — `<hc from="t12 worker">…</hc>` arrives only after your
    tool call ends). Ask the user before answering any approval dialog outside the narrow Pi startup rule in step 3.
 5. **Review** each PR whose CI is green (see Reviewer): move the card (`corral-board move <card-id> review`)
-   and use the `reviewer` template with a different model from the worker. Pause worker edits and verify the clean task worktree matches the full PR head. Launch the reviewer there with `hc run --bg --name review12 --cwd "$wt" reviewer "Review PR #12 read-only. Report with hc send $HC_TERMINAL_ID"` (substitute the actual PR number), then repeat the startup checks in step 3.
+   and use the `reviewer` template with a different model from the worker. Pause worker edits. Verify the full PR head, clean index and unchanged tracked files in the task worktree. Inspect untracked and ignored files for anything that could affect review. Expected Pi task records and logs alone do not block review. Launch the reviewer there with `hc run --bg --name review12 --cwd "$wt" reviewer "Review PR #12 read-only. Report with hc send $HC_TERMINAL_ID"` (substitute the actual PR number), then repeat the startup checks in step 3.
    - Keep the worker on standby only until its PR is merged (or closed/superseded). On `changes`, forward
      findings via `hc send t12 "..."`, wait for fix + green CI, then re-review. After **3 review-fix rounds**,
      stop and escalate to the user.
