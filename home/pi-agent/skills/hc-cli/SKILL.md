@@ -74,9 +74,16 @@ or allocate a second slot to clear a prompt.
    git -C "$wt" status --porcelain --untracked-files=all --ignored -- "${resources[@]}"
    ```
 
-   Inspect any output, symlinks and ancestor `.agents/skills` separately. Expected `.pi/tasks`
-   and `.pi/quiet-tools` alone do not trigger Pi trust. If any check fails, a trust decision was
-   denied, or resources changed without user approval, leave the child in place and ask the user.
+   These commands cover the default paths only. Inspect any output, ancestor `.agents/skills`
+   and symlink targets. Even if settings are unchanged, resolve local package and extension
+   paths relative to the settings file that declares them. Follow package manifests, globs,
+   imports and transitive dependencies without running project code. Repeat both Git checks
+   for all resolved paths in the repo (e.g. `../tools/ext.ts` in `.pi/settings.json` means
+   `tools/ext.ts`). Verify external targets against a separately trusted copy. Expected
+   `.pi/tasks` and `.pi/quiet-tools` logs alone do not trigger Pi trust.
+
+   Leave the child blocked and ask the user if any check fails, the full set of resources or
+   dependencies cannot be verified, trust was denied, or anything changed without approval.
 3. Choose **Trust (this session only)**. On Pi 1.11.0, when the arrow starts on `Trust` and
    `Trust parent folder` is between those two choices, run `hc keys "$addr" down down`.
    Read the screen again and recheck `hc get`. Only if the same prompt and path still show
