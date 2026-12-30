@@ -67,15 +67,15 @@ When the installed gate supports `prepare`, run `deploy-gate prepare` with the s
    git -C "$wt" switch --no-track -c "$branch" "$base"
    hc run --bg --name t12 --cwd "$wt" worker "<goal, scope, tests>. Report with hc send $HC_TERMINAL_ID"
    ```
-   Confirm the actual hc address and `first_message.sent` via `hc get`. Read the screen before resending. Run `(cd "$wt" && corral-board link "$card" "$addr" --branch "$branch")` and check `corral-board show "$card"`. Record the PR and full head SHA when ready. Use the same allocation for solo implementation. No automatic subagent worktrees or alternative checkout paths.
+   Check the actual address, parent, template, `cwd`, status and `first_message.sent` via `hc get "$addr" --json` immediately after each worker or reviewer launch. If blocked or undelivered, inspect `hc read --lines 0 "$addr"` before waiting. For Pi's `Trust project folder?` on the verified lease, follow [hc-cli's session-only trust and task recovery steps](../hc-cli/SKILL.md#pi-folder-trust-in-a-treehouse-worktree) in that terminal. Never switch directories to clear the prompt. Run `(cd "$wt" && corral-board link "$card" "$addr" --branch "$branch")` and check `corral-board show "$card"`. Record the PR and full head SHA when ready. Use the same allocation for solo implementation. No automatic subagent worktrees or alternative checkout paths.
 
    Only on hosts without compatible Treehouse or jq, record why and use `wt="$HOME/.local/share/pi-worktrees/$card"` with `git worktree add --no-track -b "$branch" "$wt" "$base"` and the same tracking. Never retry a failed allocation in a second location. On setup failure reclaim only a verified unused, clean slot at its original commit with the matching lease. Preserve uncertain state in `others`.
 4. **Monitor** with `hc ls` / `hc get t12`. Never poll in a loop: use `hc wait --children any`
    (start reviewing as soon as one worker finishes) or `hc wait --children all`. Run **one `hc wait`
    per tool call** (never in a shell loop — `<hc from="t12 worker">…</hc>` arrives only after your
-   tool call ends). Ask the user before answering an agent's approval dialog (`status: blocked`).
+   tool call ends). Ask the user before answering any approval dialog outside the narrow Pi startup rule in step 3.
 5. **Review** each PR whose CI is green (see Reviewer): move the card (`corral-board move <card-id> review`)
-   and use the `reviewer` template/agent so the reviewing model differs from the worker's.
+   and use the `reviewer` template with a different model from the worker. Pause worker edits. Verify the full PR head, clean index and unchanged tracked files in the task worktree. Inspect untracked and ignored files for anything that could affect review. Expected Pi task records and logs alone do not block review. Launch the reviewer there with `hc run --bg --name review12 --cwd "$wt" reviewer "Review PR #12 read-only. Report with hc send $HC_TERMINAL_ID"` (substitute the actual PR number), then repeat the startup checks in step 3.
    - Keep the worker on standby only until its PR is merged (or closed/superseded). On `changes`, forward
      findings via `hc send t12 "..."`, wait for fix + green CI, then re-review. After **3 review-fix rounds**,
      stop and escalate to the user.
