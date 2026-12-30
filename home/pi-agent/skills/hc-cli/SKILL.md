@@ -69,12 +69,14 @@ or allocate a second slot to clear a prompt.
    Read the screen again and recheck `hc get`. Only if the same prompt and path still show
    `→ Trust (this session only)` run `hc keys "$addr" enter`. A bare Enter on the default saves
    trust. `down enter` can trust the parent. Stop if the menu differs.
-4. Check `hc get` and `hc read` again. If `first_message.sent` is false, the child is idle at
-   turn 0 and the task is absent, recover the original template body (below the frontmatter in
-   `~/.config/herdr-core/templates/<role>.md` on the target host). Combine it verbatim with the
-   original task and send once with `hc send --if idle "$addr" "$instructions_and_task"`. Check
-   the turn and status for delivery or errors. The launch flag can stay false after manual
-   delivery. Never resend solely on that flag or a timeout.
+4. Check `hc get` and `hc read` again. Pi's status can briefly clear during startup. If so, use
+   `hc wait "$addr" --output 'startup help' --timeout 10` and recheck. Require Pi to report `idle`.
+   If `first_message.sent` is false, the turn is still 0 and the task is absent, recover the
+   original template body from `~/.config/herdr-core/templates/<role>.md` on the target host.
+   Combine the text below the frontmatter verbatim with the original task and send once with
+   `hc send --if idle --wait --timeout 10 "$addr" "$instructions_and_task"`. Check the turn and
+   status for delivery or errors. The launch flag can stay false after manual delivery. Never
+   resend solely on that flag or a timeout.
 
 For direct Pi launches where no template is required, `pi --approve` grants one-run trust after
 those same resource and lease checks. Pass the flag to Pi only. Keep shared templates unchanged
